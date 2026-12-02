@@ -23,9 +23,10 @@ enum Kind {
     SilentChange = 3,
     NullOrNeutralSlot = 4,
     SmallFirstReborn = 5,
+    BlankHeldNeutral = 6,
 }
 
-static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+static COUNTS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// Whether `VICTORY_TEX_AUDIT=1` is enabled.
 #[inline]
@@ -210,5 +211,33 @@ pub(crate) fn small_first_reborn(
         mips = meta.mips,
         first_level,
         format = meta.format,
+    );
+}
+
+pub(crate) fn blank_held_neutral(
+    frame: u64,
+    slot: u32,
+    meta: TexMeta,
+    first_level: u32,
+    bytes: u64,
+    reason: &'static str,
+) {
+    let Some(seq) = take(Kind::BlankHeldNeutral) else {
+        return;
+    };
+    tracing::info!(
+        target: "tex_audit",
+        kind = "blank_held_neutral",
+        seq,
+        frame,
+        slot,
+        reason,
+        addr = %format_args!("{:#x}", meta.addr),
+        width = meta.width,
+        height = meta.height,
+        mips = meta.mips,
+        format = meta.format,
+        first_level,
+        bytes,
     );
 }

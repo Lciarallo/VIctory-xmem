@@ -752,6 +752,21 @@ fn blank_recheck_frames() -> u64 {
     }
 }
 
+/// Opt-in: hold block-compressed color textures whose memory reads all zeros
+/// or whose first page (top mip) is unmapped neutral instead of publishing
+/// zeros into the shader slot (`VICTORY_SKIP_BLANK_UPLOAD=1`).
+fn skip_blank_upload() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_SKIP_BLANK_UPLOAD"))
+}
+
+/// Whether a DXGI_FORMAT value is a block-compressed color format
+/// (BC1/BC2/BC3/BC4/BC5: 70..=84; BC6H/BC7: 94..=99).
+#[inline]
+fn is_bc_format(format: u32) -> bool {
+    matches!(format, 70..=84 | 94..=99)
+}
+
 /// Since the start: whole uploads of textures picked by index from memory
 /// that read all zeros, and of those found filled by a later look.
 pub(crate) static HEAP_TEXTURES_BLANK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -3697,9 +3712,27 @@ impl State {
                     if !crate::texture::gpu_mapped(address as *const u8, 1) {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
                         missing_first_page = true;
-                        if crate::tex_audit::enabled() {
-                            let meta = crate::tex_audit::TexMeta::from_placed(address, &resource);
+                        let meta = (crate::tex_audit::enabled() || skip_blank_upload())
+                            .then(|| crate::tex_audit::TexMeta::from_placed(address, &resource));
+                        if let Some(meta) = meta
+                            && crate::tex_audit::enabled()
+                        {
                             crate::tex_audit::partly_mapped(frame, index, meta, true);
+                        }
+                        if skip_blank_upload()
+                            && let Some(meta) = meta
+                            && is_bc_format(meta.format)
+                        {
+                            crate::tex_audit::blank_held_neutral(
+                                frame,
+                                index,
+                                meta,
+                                first,
+                                len,
+                                "missing_first_page",
+                            );
+                            host.texture_slot_later(index, write, frame, most);
+                            continue;
                         }
                     }
                     partly = Some(mapped);
@@ -3799,9 +3832,10 @@ impl State {
                 && heap
                     .handle(index)
                     .is_some_and(|handle| !host.texture_slot_made_from(index, handle));
+            let defer_mirror = shows_other || late || (baking && skip_blank_upload());
             let view = phase(&mut measure, 3, || {
                 heap.handle(index).and_then(|handle| {
-                    if shows_other || late {
+                    if defer_mirror {
                         crate::descriptor::view(handle)
                     } else {
                         host.mirror(index, handle, true)
@@ -3809,7 +3843,9 @@ impl State {
                 })
             });
             let at_once = || {
-                if late && let Some(handle) = heap.handle(index) {
+                if (late || (baking && skip_blank_upload()))
+                    && let Some(handle) = heap.handle(index)
+                {
                     let _ = host.mirror(index, handle, true);
                 }
             };
@@ -3850,6 +3886,53 @@ impl State {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
+            if skip_blank_upload()
+                && !tabled
+                && !crate::texture::host_wrote(resource as usize)
+                && let Some((addr, width, height, mips, format)) =
+                    crate::resource::audit_info(resource)
+                && is_bc_format(format)
+                && let Some((at, len)) = crate::texture::title_span(resource, first)
+                && len > 0
+            {
+                let (print, blank) = phase(&mut measure, 1, || {
+                    crate::texture::fingerprint_blank(at, len)
+                });
+                if blank {
+                    HEAP_TEXTURES_BLANK[0].fetch_add(1, Ordering::Relaxed);
+                    if crate::tex_audit::enabled() {
+                        let meta = crate::tex_audit::TexMeta {
+                            addr: if addr != 0 { addr } else { at },
+                            width,
+                            height,
+                            mips,
+                            format,
+                        };
+                        crate::tex_audit::blank_held_neutral(
+                            frame,
+                            index,
+                            meta,
+                            first,
+                            len,
+                            "blank_zeros",
+                        );
+                    }
+                    host.texture_slot_recheck(
+                        index,
+                        write,
+                        frame + blank_recheck_frames(),
+                        (at, len),
+                        print,
+                        0,
+                        frame,
+                        watch,
+                    );
+                    continue;
+                }
+            }
+            if baking && skip_blank_upload() && let Some(handle) = heap.handle(index) {
+                let _ = host.mirror(index, handle, true);
+            }
             let (same, print) = if tabled {
                 (false, None)
             } else {
