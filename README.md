@@ -75,6 +75,7 @@ You can override settings directly when calling `./play-best.sh` or `./run.sh` (
 | `VICTORY_KBM_PC=1` | PC-style keyboard and mouse controls (see [Controls](#controls)) |
 | `VICTORY_PILLARBOX=1` | With `VICTORY_FULLSCREEN=1`, black bars on a screen that is not 16:9 (ultrawide); uses a little more VRAM |
 | `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
+| `VICTORY_BVH_LOOKAHEAD=1` | Experimental, off by default. After serving shader faults, try to show up to four adjacent 4 MiB cells in existing in-place mirrors. Compare page faults, frame times and rendering against the same run with `0` |
 | `CONSOLE=series-s` | Series S profile (default in `play-best.sh`: `series-x`) |
 | `OUT=3840x2160` (`VICTORY_OUTPUT`) | FSR output / render size (default in `play-best.sh`: `2560x1440`) |
 | `VICTORY_FULLSCREEN=1` | Borderless full screen |
