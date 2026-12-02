@@ -2629,7 +2629,9 @@ pub(crate) fn let_go_idle() {
                 if crate::texture::host_wrote(at) {
                     return None;
                 }
-                let made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let Ok(made) = r.host.made.try_lock() else {
+                    return None;
+                };
                 if !sole_idle(r, &made, idle_ms) {
                     return None;
                 }
