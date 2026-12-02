@@ -154,6 +154,13 @@ pub(crate) fn available_physical_ram() -> Option<u64> {
     ok.then_some(m.ullAvailPhys)
 }
 
+/// Where [`vram_keep`] stops keeping idle host copies for ten minutes: 80 %
+/// of the budget. Title memory on the card counts in what is compared with
+/// it, so [`crate::vram`] keeps the title's room below it.
+pub(crate) fn keep_line(budget: u64) -> u64 {
+    budget / 100 * 80
+}
+
 /// How long host copies of textures the title fills must have been idle to
 /// be let go, in milliseconds, and how many bytes of them go at most (the
 /// longest idle first): none but those of ten minutes while what is in use
@@ -176,7 +183,7 @@ pub(crate) fn vram_keep(budget: u64, used: u64) -> (u64, u64) {
         return (5_000, u64::MAX);
     }
     let share = |percent: u64| budget / 100 * percent;
-    if used < share(80) {
+    if used < keep_line(budget) {
         (KEPT_MS, u64::MAX)
     } else if used < share(86) {
         (GENTLE_MS, (used - share(76)).min(GENTLE_CAP))
@@ -7342,6 +7349,7 @@ impl Meter {
         let fps = frames / elapsed.as_secs_f64();
         let ms = elapsed.as_secs_f64() * 1000.0 / frames;
         let draws = (drawn - self.drawn) as f64 / frames;
+        crate::vram::drew(draws);
         (self.since, self.frames, self.drawn) = (crate::clock::Instant::now(), 0, drawn);
         // The lines (every second, and more every 5 s: sorting, system
         // calls, some forty lines written) are made by a thread of ours
@@ -7599,6 +7607,7 @@ impl Meter {
                 heap_buffer_ms = crate::two(picked_ms),
                 "frame"
             );
+            crate::vram::line();
             let native =
                 [0, 1, 2].map(|i| crate::device::NATIVE_COMPUTE[i].load(Ordering::Relaxed));
             let graphics =
@@ -9251,6 +9260,14 @@ mod batch {
                 }
             }
         }
+    }
+
+    #[test]
+    fn keep_line_is_where_copies_stop_being_kept() {
+        use super::{keep_line, vram_keep};
+        let budget = 11_452u64 << 20;
+        assert_eq!(vram_keep(budget, keep_line(budget) - 1).0, 600_000);
+        assert_eq!(vram_keep(budget, keep_line(budget)).0, 4_000);
     }
 
     #[test]

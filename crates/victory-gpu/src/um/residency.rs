@@ -142,6 +142,15 @@ static POOLS: RwLock<Vec<Option<Arc<Paged>>>> = RwLock::new(Vec::new());
 static HEAT: [AtomicU64; PAGES / 64] = [const { AtomicU64::new(0) }; PAGES / 64];
 static FORWARD: [AtomicU32; PAGES] = [const { AtomicU32::new(0) }; PAGES];
 static COUNTS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+
+/// Hot pages the last pass left in RAM for want of room, and the card's
+/// free memory at the last tick, in bytes.
+pub(crate) fn held_back_and_free() -> (u64, u64) {
+    (
+        COUNTS[HELD_BACK].load(Ordering::Relaxed),
+        COUNTS[FREE_MB].load(Ordering::Relaxed) << 20,
+    )
+}
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static SAMPLING: AtomicBool = AtomicBool::new(false);
 static SEEN: [AtomicU64; 1 << 13] = [const { AtomicU64::new(0) }; 1 << 13];
@@ -588,6 +597,8 @@ fn tick(ticks: u64, budget: &mut usize) {
     let mut seen: Vec<Move> = Vec::new();
     let mut yield_cold: Vec<Move> = Vec::new();
     let pressed = free < LOW || live > room;
+    crate::vram::ROOM_NOW.store(room, Ordering::Relaxed);
+    crate::vram::PRESSED.store(pressed, Ordering::Relaxed);
     let yield_high = yield_pct();
     let gtt = yield_high.and_then(|_| {
         crate::host::host()

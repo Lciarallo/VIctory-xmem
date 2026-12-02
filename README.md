@@ -82,6 +82,8 @@ You can override settings directly when calling `./play-best.sh` or `./run.sh`:
 | `VICTORY_CARD_PULL=0` | The CPU reads title memory on the card itself; `1`: always by the card's copies. Unset, copies only where the CPU reads it under 1000 MB/s (the log's `unified memory: the CPU reads` line says how fast) |
 | `VICTORY_PAGES_CPU_QUIET=75` | Title pages off the card that our copies read stay off it that many ticks of 200 ms (75: 15 s): fewer frames spent reading the card's memory with ray tracing. Off by default |
 | `VICTORY_PAGES_SEEN=1` | Also move to the card title pages it was only shown, never read hot (off: they filled VRAM at 8 MB/s) |
+| `VICTORY_SMALL_FIRST=1` | A texture whose copy on the card was let go for room comes back first with only its smallest levels (a few KiB to upload: shown blurred for a moment instead of black), then grows whole once that upload ran and the card has room |
+| `VICTORY_RESERVE_RELEASE=1` | Give the card's room kept for render targets back to texture copies once the world has been drawn for 20 s and the targets stopped growing, for good. Off: only once they hold 1.5 GiB, which Series S's never do, so idle copies are let go after 2 s with gigabytes of the card free |
 | `KEEP_FREE=4096` | MiB of RAM left to the rest of the system (default 8192); the game gets what is available less this, and stutters under 12 GiB |
 | `VICTORY_FSR_4K=performance` | FSR 4 (quality, balanced or performance) to `VICTORY_OUTPUT`, 4K unless set, after `./setup.sh fsr4` |
 | `VICTORY_FIDELITYFX_FRAMEGEN=1` | AMD frame generation (FSR 3.1) on top of `VICTORY_FSR_4K`. An interface the title presents on a plane of its own stays sharp; otherwise it is interpolated with the scene |
