@@ -37,7 +37,7 @@ use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_ADD, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_RETURN, VK_LEFT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS,
+    GetAsyncKeyState, VK_ADD, VK_DELETE, VK_DOWN, VK_ESCAPE, VK_F1, VK_F3, VK_F9, VK_RETURN, VK_LEFT, VK_NUMPAD0, VK_OEM_MINUS, VK_OEM_PLUS,
     VK_RIGHT, VK_SHIFT, VK_SUBTRACT, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
@@ -402,6 +402,7 @@ impl MenuKeys {
 #[derive(Default)]
 struct Hotkeys {
     f3: bool,
+    f9: bool,
     chorded: bool,
     held: u16,
 }
@@ -412,6 +413,11 @@ impl Hotkeys {
             *self = Hotkeys::default();
             return;
         }
+        let f9 = key_down(VK_F9);
+        if f9 && !self.f9 {
+            crate::draw::trigger_force_recheck_all();
+        }
+        self.f9 = f9;
         let f3 = key_down(VK_F3);
         let mut held = 0u16;
         for (i, &(vk, _)) in CHORDS.iter().enumerate() {

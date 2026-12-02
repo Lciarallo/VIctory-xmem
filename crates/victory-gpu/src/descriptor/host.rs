@@ -1266,6 +1266,25 @@ impl TextureQueue {
         self.slots.get(&index).map_or(0, |w| w.mapped)
     }
 
+    /// Diagnostic (`F9`): mark every queued slot due immediately and clear its
+    /// cached fingerprint and partial-upload state so title RAM is re-hashed
+    /// and re-uploaded if it differs from the host GPU copy.
+    fn force_recheck_all(&mut self) -> usize {
+        self.held.clear();
+        self.sleepers.clear();
+        let count = self.slots.len();
+        for w in self.slots.values_mut() {
+            w.due = 0;
+            w.looks = 0;
+            w.mapped = 0;
+            w.checked = (0, 0, 0, 0, 0, None);
+        }
+        if count > 0 {
+            self.writes += 1;
+        }
+        count
+    }
+
     /// Collect the due slots and the frame statistics in one walk under
     /// the queue lock. A scheduled recheck sets looks to one too, but
     /// already has a complete upload. A subsequent later() increments
@@ -2259,6 +2278,14 @@ impl HostHeap {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .room(frame)
+    }
+
+    /// See [`TextureQueue::force_recheck_all`].
+    pub(crate) fn texture_slots_force_recheck_all(&self) -> usize {
+        self.textures
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .force_recheck_all()
     }
 
     /// Bytes of title slot `index`'s memory that were mapped when it was

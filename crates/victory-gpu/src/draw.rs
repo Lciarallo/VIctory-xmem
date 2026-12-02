@@ -738,10 +738,20 @@ fn fast_recheck() -> bool {
 
 fn recheck_frames() -> &'static [u64; 5] {
     if fast_recheck() {
-        &[2, 6, 16, 48, 120]
+        &[2, 8, 24, 90, 400]
     } else {
         &RECHECK_FRAMES
     }
+}
+
+/// Diagnostic hotkey (`F9`): when set, the next [`State::heap_textures`] pass
+/// marks every queued texture slot due immediately and invalidates cached
+/// fingerprints so title RAM is re-hashed and re-uploaded if it differs.
+pub(crate) static FORCE_RECHECK_ALL: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn trigger_force_recheck_all() {
+    FORCE_RECHECK_ALL.store(true, Ordering::Release);
 }
 
 fn blank_recheck_frames() -> u64 {
@@ -3376,6 +3386,14 @@ impl State {
         // Slots whose texture's memory the runtime mapped, unmapped or
         // wrote since the last pass are due again.
         host.texture_slots_remapped(frame);
+        if FORCE_RECHECK_ALL.swap(false, Ordering::AcqRel) {
+            let slots = host.texture_slots_force_recheck_all();
+            tracing::info!(
+                target: "tex_audit",
+                slots,
+                "F9 force-recheck triggered: all queued texture slots marked due"
+            );
+        }
         // The slots of textures whose host copy changed for one with more
         // levels since the last pass are made again from it; those whose new
         // view's upload has run are made from that.
