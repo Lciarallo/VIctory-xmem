@@ -105,6 +105,8 @@ mod switch;
 #[cfg(windows)]
 mod tdr;
 #[cfg(windows)]
+mod tex_audit;
+#[cfg(windows)]
 mod texback;
 #[cfg(windows)]
 mod texlate;

@@ -2480,6 +2480,18 @@ impl HostHeap {
                 }
             }
         }
+        if crate::tex_audit::enabled() {
+            let meta = view_at(key as u32, (key >> 32) as u32)
+                .map_or_else(Default::default, |v| {
+                    crate::tex_audit::TexMeta::from_view(&v, 0)
+                });
+            crate::tex_audit::null_or_neutral_slot(
+                crate::frame::current(),
+                index,
+                "unmapped_gone",
+                meta,
+            );
+        }
         self.unmake(index);
         STALE[4].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         true
@@ -2551,6 +2563,18 @@ impl HostHeap {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 let kept = neutral_for(&view, self.at(index));
+                if crate::tex_audit::enabled() {
+                    crate::tex_audit::null_or_neutral_slot(
+                        crate::frame::current(),
+                        index,
+                        if kept.is_some() {
+                            "neutral_upload_pending"
+                        } else {
+                            "null_upload_pending"
+                        },
+                        crate::tex_audit::TexMeta::from_view(&view, 0),
+                    );
+                }
                 self.put(index);
                 self.clear_twin(index);
                 LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
@@ -3481,6 +3505,18 @@ impl HostHeap {
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
                     let kept = neutral_for(&view, self.at(index));
+                    if crate::tex_audit::enabled() {
+                        crate::tex_audit::null_or_neutral_slot(
+                            crate::frame::current(),
+                            index,
+                            if kept.is_some() {
+                                "neutral_new_texture"
+                            } else {
+                                "null_new_texture"
+                            },
+                            crate::tex_audit::TexMeta::from_view(&view, 0),
+                        );
+                    }
                     self.put(index);
                     self.clear_twin(index);
                     self.keep(index, kept);
@@ -3514,6 +3550,18 @@ impl HostHeap {
             };
             if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
+                if crate::tex_audit::enabled() && is_texture_view(&view) {
+                    crate::tex_audit::null_or_neutral_slot(
+                        crate::frame::current(),
+                        index,
+                        if later {
+                            "null_waits_later"
+                        } else {
+                            "null_unmade"
+                        },
+                        crate::tex_audit::TexMeta::from_view(&view, 0),
+                    );
+                }
             }
             if kept.is_some() || !self.sampler {
                 self.put(index);
@@ -4903,6 +4951,14 @@ fn unmade_shader_texture(
                 times,
                 neutral = true,
                 "placed shader texture view at address 0 (no memory yet): resource {resource:?}, view {desc:?}"
+            );
+        }
+        if crate::tex_audit::enabled() {
+            crate::tex_audit::null_or_neutral_slot(
+                crate::frame::current(),
+                u32::MAX,
+                "neutral_addr_zero",
+                crate::tex_audit::TexMeta::from_placed(0, resource),
             );
         }
         return neutral_for(view, at).map(Some);

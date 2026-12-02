@@ -3604,6 +3604,24 @@ impl State {
                 }
                 if print == crate::texture::blank_print(len) {
                     HEAP_TEXTURES_BLANK[1].fetch_add(1, Ordering::Relaxed);
+                    if crate::tex_audit::enabled() {
+                        let meta = heap
+                            .handle(index)
+                            .and_then(crate::descriptor::view)
+                            .map_or(
+                                crate::tex_audit::TexMeta {
+                                    addr: at as u64,
+                                    ..Default::default()
+                                },
+                                |v| crate::tex_audit::TexMeta::from_view(&v, at as u64),
+                            );
+                        crate::tex_audit::blank_filled(
+                            frame,
+                            index,
+                            meta,
+                            frame.saturating_sub(uploaded),
+                        );
+                    }
                 }
                 if watch.is_none() {
                     crate::inplace::follow_texture(start, end, true);
@@ -3611,8 +3629,22 @@ impl State {
                 }
                 again_in = 1;
                 HEAP_TEXTURES_RECHECKED[1 + usize::from(notified)].fetch_add(1, Ordering::Relaxed);
+                if !notified && crate::tex_audit::enabled() {
+                    let meta = heap
+                        .handle(index)
+                        .and_then(crate::descriptor::view)
+                        .map_or(
+                            crate::tex_audit::TexMeta {
+                                addr: at as u64,
+                                ..Default::default()
+                            },
+                            |v| crate::tex_audit::TexMeta::from_view(&v, at as u64),
+                        );
+                    crate::tex_audit::silent_change(frame, index, meta);
+                }
             }
             let mut partly = None;
+            let mut missing_first_page = false;
             let mut there = None;
             if let Some(View::Placed(false, resource, desc)) =
                 heap.handle(index).and_then(crate::descriptor::view)
@@ -3640,6 +3672,11 @@ impl State {
                     }
                     if !crate::texture::gpu_mapped(address as *const u8, 1) {
                         HEAP_TEXTURES_PARTLY[2].fetch_add(1, Ordering::Relaxed);
+                        missing_first_page = true;
+                        if crate::tex_audit::enabled() {
+                            let meta = crate::tex_audit::TexMeta::from_placed(address, &resource);
+                            crate::tex_audit::partly_mapped(frame, index, meta, true);
+                        }
                     }
                     partly = Some(mapped);
                 }
@@ -3692,6 +3729,20 @@ impl State {
                     // (`most`), or until the card has room; the pass
                     // goes on, within a count that bounds one pass.
                     host.texture_slot_held(index, write);
+                    if crate::tex_audit::enabled() {
+                        let meta = heap
+                            .handle(index)
+                            .and_then(crate::descriptor::view)
+                            .map_or_else(Default::default, |v| {
+                                crate::tex_audit::TexMeta::from_view(&v, 0)
+                            });
+                        crate::tex_audit::null_or_neutral_slot(
+                            frame,
+                            index,
+                            "held_no_room",
+                            meta,
+                        );
+                    }
                     if refused > 1024 {
                         break;
                     }
@@ -3808,6 +3859,10 @@ impl State {
                     }
                     if blank {
                         HEAP_TEXTURES_BLANK[0].fetch_add(1, Ordering::Relaxed);
+                        if crate::tex_audit::enabled() {
+                            let meta = crate::tex_audit::TexMeta::from_resource(resource, at as u64);
+                            crate::tex_audit::blank_zeros(frame, index, meta, first, len);
+                        }
                     }
                     host.texture_slot_recheck(
                         index,
@@ -3833,6 +3888,11 @@ impl State {
                         });
                         if blank {
                             HEAP_TEXTURES_BLANK[0].fetch_add(1, Ordering::Relaxed);
+                            if crate::tex_audit::enabled() {
+                                let meta =
+                                    crate::tex_audit::TexMeta::from_resource(resource, at as u64);
+                                crate::tex_audit::blank_zeros(frame, index, meta, first, len);
+                            }
                         }
                         host.texture_slot_recheck(
                             index,
@@ -3956,6 +4016,10 @@ impl State {
             };
             if again.is_some() {
                 HEAP_TEXTURES_PARTLY[1].fetch_add(1, Ordering::Relaxed);
+                if !missing_first_page && crate::tex_audit::enabled() {
+                    let meta = crate::tex_audit::TexMeta::from_resource(resource, 0);
+                    crate::tex_audit::partly_mapped(frame, index, meta, false);
+                }
             }
             if tabled {
                 // Nothing was staged here, so nothing is counted or spent,
@@ -3999,6 +4063,10 @@ impl State {
                     });
                     if blank {
                         HEAP_TEXTURES_BLANK[0].fetch_add(1, Ordering::Relaxed);
+                        if crate::tex_audit::enabled() {
+                            let meta = crate::tex_audit::TexMeta::from_resource(resource, at as u64);
+                            crate::tex_audit::blank_zeros(frame, index, meta, first, len);
+                        }
                     }
                     host.texture_slot_recheck(
                         index,

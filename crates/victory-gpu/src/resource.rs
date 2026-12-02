@@ -1435,6 +1435,28 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
     })
 }
 
+#[cfg(windows)]
+pub(crate) fn audit_info(this: This) -> Option<(u64, u64, u32, u16, u32)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    Some((
+        r.data() as u64,
+        r.desc.width,
+        r.desc.height,
+        r.desc.mip_levels,
+        r.desc.format,
+    ))
+}
+
+#[cfg(windows)]
+pub(crate) fn placed_audit_info(desc: &[u32; 14]) -> (u64, u32, u16, u32) {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    (d.width, d.height, d.mip_levels, d.format)
+}
+
 /// Host copies replaced by ones with more levels, for as long as a thread
 /// that asked for one may still be about to record its use
 /// ([`host_resource`]): when, and the copy.
@@ -1517,6 +1539,20 @@ fn want_level_in(this: This, first: u32, asked: Asked) {
             Growth::Park => {
                 if park_once(&host.small_first) {
                     crate::vram::SMALL_FIRST[3].fetch_add(1, Relaxed);
+                    if crate::tex_audit::enabled() {
+                        crate::tex_audit::small_first_reborn(
+                            crate::frame::current(),
+                            "parked_small",
+                            crate::tex_audit::TexMeta {
+                                addr: r.data() as u64,
+                                width: r.desc.width,
+                                height: r.desc.height,
+                                mips: r.desc.mip_levels,
+                                format: r.desc.format,
+                            },
+                            host.base,
+                        );
+                    }
                     park(r.data() as u64, host);
                 }
                 return;
@@ -1539,6 +1575,24 @@ fn want_level_in(this: This, first: u32, asked: Asked) {
     HELD[2].fetch_add(1, Relaxed);
     if state != SMALL_NO {
         crate::vram::SMALL_FIRST[2].fetch_add(1, Relaxed);
+    }
+    if crate::tex_audit::enabled() {
+        crate::tex_audit::small_first_reborn(
+            crate::frame::current(),
+            if state != SMALL_NO {
+                "grow_from_small"
+            } else {
+                "grow_level"
+            },
+            crate::tex_audit::TexMeta {
+                addr: r.data() as u64,
+                width: r.desc.width,
+                height: r.desc.height,
+                mips: r.desc.mip_levels,
+                format: r.desc.format,
+            },
+            first,
+        );
     }
     if let Some(old) = made.take() {
         if old.0.filled {
@@ -1898,6 +1952,20 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             crate::vram::SMALL_FIRST[0].fetch_add(1, Relaxed);
             crate::vram::SMALL_FIRST[1].fetch_add(host.bytes, Relaxed);
             crate::vram::SMALL_HELD.fetch_add(1, Relaxed);
+            if crate::tex_audit::enabled() {
+                crate::tex_audit::small_first_reborn(
+                    crate::frame::current(),
+                    "made_small",
+                    crate::tex_audit::TexMeta {
+                        addr: r.data() as u64,
+                        width: r.desc.width,
+                        height: r.desc.height,
+                        mips: r.desc.mip_levels,
+                        format: r.desc.format,
+                    },
+                    base,
+                );
+            }
         }
         if base > 0 {
             HELD[0].fetch_add(1, Relaxed);
