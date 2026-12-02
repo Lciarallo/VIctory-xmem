@@ -507,6 +507,13 @@ fn neutral_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<ID3D12Res
     Some(texture.clone())
 }
 
+/// Opt-in: populate pending texture slots (`later == true`) with the neutral
+/// placeholder texture instead of a null SRV while their real upload waits.
+fn neutral_pending() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_NEUTRAL_PENDING"))
+}
+
 static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 
 /// Makes the slots whose new texture's upload has run
@@ -3543,12 +3550,32 @@ impl HostHeap {
             }
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
-            let kept = if later {
-                None
+            let (kept, neutral_later) = if later {
+                if !self.sampler && is_texture_view(&view) && neutral_pending() {
+                    if let Some(res) = neutral_for(&view, self.at(index)) {
+                        (Some(Some(res)), true)
+                    } else {
+                        (None, false)
+                    }
+                } else {
+                    (None, false)
+                }
             } else {
-                make_descriptor(&view, self.at(index), self.twin(index), true)
+                (
+                    make_descriptor(&view, self.at(index), self.twin(index), true),
+                    false,
+                )
             };
-            if kept.is_none() && !self.sampler {
+            if neutral_later {
+                if crate::tex_audit::enabled() {
+                    crate::tex_audit::null_or_neutral_slot(
+                        crate::frame::current(),
+                        index,
+                        "neutral_waits_later",
+                        crate::tex_audit::TexMeta::from_view(&view, 0),
+                    );
+                }
+            } else if kept.is_none() && !self.sampler {
                 null_for(&view, self.at(index));
                 if crate::tex_audit::enabled() && is_texture_view(&view) {
                     crate::tex_audit::null_or_neutral_slot(
@@ -3573,7 +3600,7 @@ impl HostHeap {
             if unmade {
                 self.made.set(index, 0);
             }
-            self.twin_made(index, kept.is_some() && twinned(&view));
+            self.twin_made(index, !later && kept.is_some() && twinned(&view));
             self.keep(index, kept.flatten());
             self.quick_is(index, if later || unmade { 0 } else { key });
             drop(held);

@@ -729,6 +729,29 @@ const RECHECK_FRAMES: [u64; 5] = [4, 12, 40, 120, 400];
 /// it. A look reads 48 KiB.
 const BLANK_RECHECK_FRAMES: u64 = 8;
 
+/// Opt-in: shorter recheck intervals for pending/blank textures
+/// (`VICTORY_FAST_RECHECK=1`).
+fn fast_recheck() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FAST_RECHECK"))
+}
+
+fn recheck_frames() -> &'static [u64; 5] {
+    if fast_recheck() {
+        &[2, 6, 16, 48, 120]
+    } else {
+        &RECHECK_FRAMES
+    }
+}
+
+fn blank_recheck_frames() -> u64 {
+    if fast_recheck() {
+        4
+    } else {
+        BLANK_RECHECK_FRAMES
+    }
+}
+
 /// Since the start: whole uploads of textures picked by index from memory
 /// that read all zeros, and of those found filled by a later look.
 pub(crate) static HEAP_TEXTURES_BLANK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -3482,7 +3505,7 @@ impl State {
             } else {
                 None
             };
-            let mut again_in = RECHECK_FRAMES[0];
+            let mut again_in = recheck_frames()[0];
             let mut changed = None;
             let mut watch = None;
             if let Some((at, len, print, looks, uploaded, prior)) = host.texture_slot_checked(index)
@@ -3546,9 +3569,10 @@ impl State {
                     // per 30 s in a still scene). Such a texture goes on to
                     // the later looks instead.
                     let watch = watch.filter(|&since| since != 0);
-                    match (watch, RECHECK_FRAMES.get(usize::from(looks) + 1)) {
+                    let rechecks = recheck_frames();
+                    match (watch, rechecks.get(usize::from(looks) + 1)) {
                         (None, _) if blank => {
-                            let wait = BLANK_RECHECK_FRAMES << looks.min(3);
+                            let wait = blank_recheck_frames() << looks.min(3);
                             host.texture_slot_recheck(
                                 index,
                                 write,
@@ -3581,7 +3605,7 @@ impl State {
                             None,
                         ),
                         (_, None) => {
-                            let wait = RECHECK_FRAMES[RECHECK_FRAMES.len() - 1];
+                            let wait = rechecks[rechecks.len() - 1];
                             host.texture_slot_recheck(
                                 index,
                                 write,
