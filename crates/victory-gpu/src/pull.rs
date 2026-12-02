@@ -343,14 +343,6 @@ impl Reader {
                 queue.queue.Signal(&queue.fence, *sent).map_err(|_| true)?;
                 *sent
             };
-            if queue.fence.GetCompletedValue() < value {
-                queue
-                    .fence
-                    .SetEventOnCompletion(value, self.event)
-                    .map_err(|_| true)?;
-                let timeout = LONGEST_MS * n.div_ceil(PIECE) as u32;
-                if WaitForSingleObject(self.event, timeout) != WAIT_OBJECT_0 {
-                    return Err(true);
             // Asked in a loop first, the thread given up between asks:
             // a copy takes 0.05-3 ms, and the event came a wake of
             // vkd3d-proton's fence thread later than the copy ended.
@@ -361,7 +353,8 @@ impl Reader {
                         .fence
                         .SetEventOnCompletion(value, self.event)
                         .map_err(|_| true)?;
-                    if WaitForSingleObject(self.event, LONGEST_MS) != WAIT_OBJECT_0 {
+                    let timeout = LONGEST_MS * n.div_ceil(PIECE) as u32;
+                    if WaitForSingleObject(self.event, timeout) != WAIT_OBJECT_0 {
                         return Err(true);
                     }
                     break;
