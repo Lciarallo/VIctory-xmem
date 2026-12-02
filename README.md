@@ -88,6 +88,7 @@ You can override settings directly when calling `./play-best.sh` or `./run.sh` (
 | `VICTORY_PAGE_SAMPLE=1`, `VICTORY_LOOP_PROBE=<shader hash prefix>` | Sample pages visited by a selected BVH traversal shader in a diagnostics build |
 | `VICTORY_POOL_MOVE=1` | Drain occupied texture blocks under VRAM pressure |
 | `VICTORY_CARD_PULL=0` | The CPU reads title memory on the card itself; `1`: always by the card's copies. Unset, copies only where the CPU reads it under 1000 MB/s (the log's `unified memory: the CPU reads` line says how fast) |
+| `VICTORY_CARD_PULL_BATCH=0` | Use the original 4 MiB copy size for GPU readback of title memory. The default groups up to 16 MiB when one mirror covers the whole group |
 | `VICTORY_PAGES_CPU_QUIET=75` | Title pages off the card that our copies read stay off it that many ticks of 200 ms (75: 15 s): fewer frames spent reading the card's memory with ray tracing. Off by default |
 | `VICTORY_PAGES_SEEN=1` | Also move to the card title pages it was only shown, never read hot (off: they filled VRAM at 8 MB/s) |
 | `VICTORY_SMALL_FIRST=1` | A texture whose copy on the card was let go for room comes back first with only its smallest levels (a few KiB to upload: shown blurred for a moment instead of black), then grows whole once that upload ran and the card has room |
