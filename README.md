@@ -73,6 +73,7 @@ You can override settings directly when calling `./play-best.sh` or `./run.sh`:
 | `VICTORY_FULLSCREEN_RES=2560x1440` | Full screen size, if not the screen's |
 | `FSR=0` (`VICTORY_FSR_4K=performance`) | Disable/configure FSR 4 upscaler |
 | `ROOM=75` | Lower texture VRAM budget percent (default in `play-best.sh`: `85`) |
+| `VICTORY_AMBIENT_ALPHA=1` | Dust and particles indoors: their light volume is held to this multiple of the light around, so the walls' sky light does not turn them into white specks and haze (0: the title's own) |
 | `VICTORY_PAGES=0` | Title memory stays where it starts, RAM or card |
 | `VICTORY_PAGE_PASS_MS`, `VICTORY_PAGE_MOVE_MB` | Paging interval and pass budget, default 400 ms and 32 MiB |
 | `VICTORY_PAGE_ADAPTIVE=1` | Adjust the discretionary page budget using migration time and render-thread present intervals |
