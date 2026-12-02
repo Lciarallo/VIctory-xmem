@@ -781,6 +781,10 @@ fn is_bc_format(format: u32) -> bool {
 /// that read all zeros, and of those found filled by a later look.
 pub(crate) static HEAP_TEXTURES_BLANK: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Since the start: partly-mapped textures whose views were clamped to
+/// begin at their first whole level (`crate::resource::partly_clamp`).
+pub(crate) static PARTLY_CLAMPED: AtomicU64 = AtomicU64::new(0);
+
 /// Since the last frame line, looks at uploaded textures picked by index:
 /// those that found the memory as it was, those that found it changed with
 /// nothing to tell of it (the title fills a texture after it wrote its
@@ -3701,6 +3705,9 @@ impl State {
                 }
             }
             let mut partly = None;
+            // The level its views begin at changed in this look
+            // (`crate::resource::partly_clamp`).
+            let mut shown_changed = false;
             let mut missing_first_page = false;
             let mut there = None;
             if let Some(View::Placed(false, resource, desc)) =
@@ -3754,6 +3761,30 @@ impl State {
                         }
                     }
                     partly = Some(mapped);
+                }
+                // Shown from its first whole level while it is partly mapped,
+                // and from where its view says once it is whole. A change
+                // makes the slot's view again below, when the upload has run
+                // (until then the slot shows what it showed).
+                if crate::resource::partly_clamp() {
+                    let from = match partly {
+                        Some(mapped) => {
+                            let level = crate::resource::first_whole_level(&resource, first, mapped);
+                            if level > first { level } else { 0 }
+                        }
+                        None => 0,
+                    };
+                    let texture = if from > 0 {
+                        crate::resource::texture_at(address, &resource)
+                    } else {
+                        crate::resource::texture_at_made(address, &resource)
+                    };
+                    if let Some(texture) = texture {
+                        shown_changed = crate::resource::show_whole_from(texture.this(), from);
+                        if shown_changed && from > 0 {
+                            PARTLY_CLAMPED.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
             }
             // A texture object the host renders to or writes holds the
@@ -4088,9 +4119,13 @@ impl State {
                 note(if waited { Kind::Waited } else { Kind::Ready }, since);
                 note(Kind::Noticed, away);
             }
-            if shows_other && let Some(handle) = heap.handle(index) {
+            if (shows_other || shown_changed) && let Some(handle) = heap.handle(index) {
                 phase(&mut measure, 7, || {
-                    host.texture_slot_flip(list, index, handle)
+                    if shows_other {
+                        host.texture_slot_flip(list, index, handle)
+                    } else {
+                        host.texture_slot_remake(list, index, handle)
+                    }
                 });
             }
             if late && let Some(handle) = heap.handle(index) {

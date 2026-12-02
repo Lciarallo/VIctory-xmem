@@ -320,6 +320,9 @@ struct Flip {
     late: Option<u64>,
     /// When it was asked (`crate::host::now_ms`), for `crate::texlate`.
     asked: u64,
+    /// Remake the slot even when `self.made.get(index) == Some(key)` (e.g.
+    /// `VICTORY_PARTLY_CLAMP` changing the clamp level of the same view).
+    remake: bool,
 }
 
 /// Slots held back now, until the lists sent before their texture was made
@@ -366,6 +369,53 @@ fn note_before(index: u32, was: u64, by: &'static str) {
     }
 }
 
+/// Whether a slot that is let go, or whose view waits or could not be made,
+/// shows the neutral grey texture instead of nothing (zeros: black)
+/// (`VICTORY_GRAY_WAITING=1`; unset: as before). From Leila (tshado,
+/// tshadofr/Leila patch 0022, GPL-3.0-or-later).
+fn gray_waiting() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_GRAY_WAITING").is_some_and(|v| v == "1");
+        if on {
+            tracing::info!(
+                "slots let go or waiting show the neutral grey, not black (VICTORY_GRAY_WAITING)"
+            );
+        }
+        on
+    })
+}
+
+/// The neutral texture's texel: mid grey, and that alpha.
+fn neutral_pixel(alpha: u8) -> [u8; 4] {
+    [0x80, 0x80, 0x80, alpha]
+}
+
+/// The neutral texture's alpha (`VICTORY_NEUTRAL_ALPHA`, 0 to 255; 128 unless
+/// set).
+fn neutral_alpha() -> u8 {
+    static ALPHA: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ALPHA.get_or_init(|| {
+        std::env::var("VICTORY_NEUTRAL_ALPHA")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0x80)
+    })
+}
+
+/// Default-on anti-flicker fixes (all-heap flip drain, slot flip recovery,
+/// and stricter view kin checks). Set `VICTORY_ANTI_FLICKER=0` to disable.
+fn anti_flicker() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var_os("VICTORY_ANTI_FLICKER").is_none_or(|v| v != "0");
+        if !on {
+            tracing::info!("anti-flicker fixes disabled (VICTORY_ANTI_FLICKER=0)");
+        }
+        on
+    })
+}
+
 /// A 1x1 gray texture, in the place of one that is not there yet.
 fn neutral() -> Option<&'static ID3D12Resource> {
     static TEXTURE: std::sync::OnceLock<Option<ID3D12Resource>> = std::sync::OnceLock::new();
@@ -377,7 +427,13 @@ fn neutral() -> Option<&'static ID3D12Resource> {
             // SAFETY: the buffer's mapping; plain creation and recording,
             // waited for before what it names goes.
             unsafe {
-                std::ptr::write_bytes(data, 0x80, 256);
+                // Mid grey, its alpha by `VICTORY_NEUTRAL_ALPHA` (128 unless
+                // set; jaxe's 127, eikkapine/jaxe, GPL-3.0-or-later: under a
+                // half, so leaves cut out by alpha are not drawn as grey
+                // cards while their texture loads).
+                for pixel in std::slice::from_raw_parts_mut(data, 256).chunks_exact_mut(4) {
+                    pixel.copy_from_slice(&neutral_pixel(neutral_alpha()));
+                }
                 let mut made: Option<ID3D12Resource> = None;
                 device
                     .CreateCommittedResource(
@@ -520,7 +576,13 @@ static FLIPS: Mutex<Vec<Flip>> = Mutex::new(Vec::new());
 /// ([`HostHeap::texture_slots_flip`]); on any thread. Not if the heap is at
 /// something else: the next texture pass does.
 pub(crate) fn flip_now() {
-    let _ = super::with_view_heap(HostHeap::texture_slots_flip);
+    if anti_flicker() {
+        super::for_each_view_heap(|heap| {
+            heap.texture_slots_flip();
+        });
+    } else {
+        let _ = super::with_view_heap(HostHeap::texture_slots_flip);
+    }
 }
 
 /// Since the start: slots made from their new view after its upload had run,
@@ -2550,7 +2612,19 @@ impl HostHeap {
     /// until then it shows what it showed. (Made at once, the frames on the
     /// card read the new view before its levels were filled.)
     pub(crate) fn texture_slot_flip(&self, list: &crate::host::HostList, index: u32, handle: u64) {
-        self.flip(list, index, handle, None);
+        self.flip(list, index, handle, None, false);
+    }
+
+    /// Like [`HostHeap::texture_slot_flip`], but remakes the host descriptor
+    /// even when the slot is already made from the same record key (used when
+    /// `VICTORY_PARTLY_CLAMP` changes the clamped mip level of the texture).
+    pub(crate) fn texture_slot_remake(
+        &self,
+        list: &crate::host::HostList,
+        index: u32,
+        handle: u64,
+    ) {
+        self.flip(list, index, handle, None, true);
     }
 
     /// The same of a slot that shows nothing of the texture the record at
@@ -2563,7 +2637,7 @@ impl HostHeap {
         handle: u64,
     ) {
         if self.show_later(index, handle) {
-            self.flip(list, index, handle, Some(crate::frame::current()));
+            self.flip(list, index, handle, Some(crate::frame::current()), false);
         }
     }
 
@@ -2589,7 +2663,7 @@ impl HostHeap {
             let old = view_at(shown as u32, (shown >> 32) as u32);
             let kept = old.is_some_and(|old| match kin(&old, &view) {
                 Kin::Same => true,
-                kin => crate::resource::room_lately() && kin.kept(KEEP_SHOWN),
+                kin => keeps(kin),
             });
             if shown == 0 || !kept {
                 #[cfg(feature = "diagnostics")]
@@ -2643,12 +2717,20 @@ impl HostHeap {
                 key,
                 late,
                 asked,
+                remake: false,
             };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
     }
 
-    fn flip(&self, list: &crate::host::HostList, index: u32, handle: u64, late: Option<u64>) {
+    fn flip(
+        &self,
+        list: &crate::host::HostList,
+        index: u32,
+        handle: u64,
+        late: Option<u64>,
+        remake: bool,
+    ) {
         let (heap, key) = (std::ptr::from_ref(self) as usize, record_key(handle));
         let asked = crate::host::now_ms();
         list.defer_host(move || {
@@ -2661,6 +2743,7 @@ impl HostHeap {
                 key,
                 late,
                 asked,
+                remake,
             };
             FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
         });
@@ -2697,13 +2780,13 @@ impl HostHeap {
             let Some(shown) = self.made.get(f.index) else {
                 continue;
             };
-            if shown == f.key {
+            if !f.remake && shown == f.key {
                 continue;
             }
             // Written again since, or made null: that write is in the queue.
             // (A slot shown late is null until now.)
             let view = view_at(f.key as u32, (f.key >> 32) as u32);
-            let there = shown != 0 || f.late.is_some();
+            let there = shown != 0 || f.late.is_some() || anti_flicker();
             let (true, true, Some(view)) =
                 (f.key != 0 && record_key(f.handle) == f.key, there, view)
             else {
@@ -2793,13 +2876,20 @@ impl HostHeap {
         if key == 0 {
             return;
         }
-        match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
-            None => null_view(self.at(index)),
-        }
+        let kept = match view_at(key as u32, (key >> 32) as u32) {
+            Some(view) if gray_waiting() => neutral_for(&view, self.at(index)),
+            Some(view) => {
+                null_for(&view, self.at(index));
+                None
+            }
+            None => {
+                null_view(self.at(index));
+                None
+            }
+        };
         self.put(index);
         self.clear_twin(index);
-        self.keep(index, None);
+        self.keep(index, kept);
     }
 
     /// The slots [`HostHeap::note_buffer`] found stale for slot `index`, with
@@ -3179,7 +3269,7 @@ impl HostHeap {
         };
         let kin = kin(&old, &new);
         if !is_texture_view(&old)
-            || !(kin == Kin::Same || crate::resource::room_lately() && kin.kept(KEEP_SHOWN))
+            || !(kin == Kin::Same || keeps(kin))
         {
             return false;
         }
@@ -3498,7 +3588,7 @@ impl HostHeap {
                 // And of another texture that can stand for it: black, then
                 // grey for a frame or two is what popped.
                 if is_texture_view(&old) {
-                    let kept = crate::resource::room_lately() && kin.kept(KEEP_SHOWN);
+                    let kept = keeps(kin);
                     rewritten(kin, kept);
                     if kept {
                         drop(held);
@@ -3531,7 +3621,7 @@ impl HostHeap {
                 let old = view_at(shown as u32, (shown >> 32) as u32);
                 let kept = old.is_some_and(|old| match kin(&old, &view) {
                     Kin::Same => true,
-                    kin => crate::resource::room_lately() && kin.kept(KEEP_SHOWN),
+                    kin => keeps(kin),
                 });
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
@@ -3564,6 +3654,7 @@ impl HostHeap {
                     key,
                     late,
                     asked: crate::host::now_ms(),
+                    remake: false,
                 };
                 FLIPS.lock().unwrap_or_else(|e| e.into_inner()).push(flip);
                 NEW_LATER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -3578,7 +3669,8 @@ impl HostHeap {
             self.quick_is(index, 0);
             self.made.set(index, if later { 0 } else { key });
             let (kept, neutral_later) = if later {
-                if !self.sampler && is_texture_view(&view) && neutral_pending() {
+                if !self.sampler && is_texture_view(&view) && (neutral_pending() || gray_waiting())
+                {
                     if let Some(res) = neutral_for(&view, self.at(index)) {
                         (Some(Some(res)), true)
                     } else {
@@ -3593,7 +3685,7 @@ impl HostHeap {
                     false,
                 )
             };
-            if neutral_later {
+            let stand_in = if neutral_later {
                 if crate::tex_audit::enabled() {
                     crate::tex_audit::null_or_neutral_slot(
                         crate::frame::current(),
@@ -3602,21 +3694,48 @@ impl HostHeap {
                         crate::tex_audit::TexMeta::from_view(&view, 0),
                     );
                 }
+                None
             } else if kept.is_none() && !self.sampler {
-                null_for(&view, self.at(index));
-                if crate::tex_audit::enabled() && is_texture_view(&view) {
-                    crate::tex_audit::null_or_neutral_slot(
-                        crate::frame::current(),
-                        index,
-                        if later {
-                            "null_waits_later"
-                        } else {
-                            "null_unmade"
-                        },
-                        crate::tex_audit::TexMeta::from_view(&view, 0),
-                    );
+                if gray_waiting() {
+                    let res = neutral_for(&view, self.at(index));
+                    if crate::tex_audit::enabled() && is_texture_view(&view) {
+                        crate::tex_audit::null_or_neutral_slot(
+                            crate::frame::current(),
+                            index,
+                            if res.is_some() {
+                                if later {
+                                    "neutral_waits_later"
+                                } else {
+                                    "neutral_unmade"
+                                }
+                            } else if later {
+                                "null_waits_later"
+                            } else {
+                                "null_unmade"
+                            },
+                            crate::tex_audit::TexMeta::from_view(&view, 0),
+                        );
+                    }
+                    res
+                } else {
+                    null_for(&view, self.at(index));
+                    if crate::tex_audit::enabled() && is_texture_view(&view) {
+                        crate::tex_audit::null_or_neutral_slot(
+                            crate::frame::current(),
+                            index,
+                            if later {
+                                "null_waits_later"
+                            } else {
+                                "null_unmade"
+                            },
+                            crate::tex_audit::TexMeta::from_view(&view, 0),
+                        );
+                    }
+                    None
                 }
-            }
+            } else {
+                None
+            };
             if kept.is_some() || !self.sampler {
                 self.put(index);
             }
@@ -3628,7 +3747,7 @@ impl HostHeap {
                 self.made.set(index, 0);
             }
             self.twin_made(index, !later && kept.is_some() && twinned(&view));
-            self.keep(index, kept.flatten());
+            self.keep(index, kept.flatten().or(stand_in));
             self.quick_is(index, if later || unmade { 0 } else { key });
             drop(held);
             self.unmake_stale(index, stale);
@@ -4823,6 +4942,14 @@ fn make_descriptor(
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
                     return None;
                 }
+                // A texture not all mapped yet is shown from its first whole
+                // level (`crate::resource::partly_clamp`).
+                let whole_from = crate::resource::shown_whole_from(resource);
+                if whole_from > 0
+                    && let Some(desc) = &mut desc
+                {
+                    from_level(desc, whole_from);
+                }
                 // A host copy that begins at a later level than the title's
                 // texture is shown from there.
                 if copy.base > 0
@@ -5030,6 +5157,35 @@ fn unmade_shader_texture(
     None
 }
 
+/// The view `desc` of a texture begins no earlier than level `level` (of the
+/// title's texture): fewer levels, and its least detail clamp there too.
+fn from_level(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, level: u32) {
+    let raise = |most: &mut u32, levels: &mut u32, lod: &mut f32| {
+        if level <= *most {
+            return;
+        }
+        let lost = level - *most;
+        *most = level;
+        if *levels != u32::MAX {
+            *levels = levels.saturating_sub(lost).max(1);
+        }
+        *lod = lod.max(level as f32);
+    };
+    match desc.ViewDimension {
+        D3D12_SRV_DIMENSION_TEXTURE2D => {
+            // SAFETY: the member its dimension says.
+            let t = unsafe { &mut desc.Anonymous.Texture2D };
+            raise(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        }
+        D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+            // SAFETY: the member its dimension says.
+            let t = unsafe { &mut desc.Anonymous.Texture2DArray };
+            raise(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+        }
+        _ => {}
+    }
+}
+
 /// The view `desc` of a texture, of a host copy of its levels from `base`
 /// on (`crate::resource::held_only`). What it shows of larger ones, if any,
 /// is left out.
@@ -5106,10 +5262,71 @@ impl Kin {
     }
 }
 
+/// PC DXGI format code of a texture shader view, or 0 if unknown.
+fn view_dxgi_format(view: &View) -> u32 {
+    let raw = match view {
+        View::Placed(false, resource, desc) if resource[0] != 1 => {
+            if desc[0] != 0 {
+                desc[0]
+            } else {
+                resource[8]
+            }
+        }
+        View::Shader(_, Some(desc)) => desc[0],
+        _ => 0,
+    };
+    if raw != 0 {
+        crate::resource::pc_format(raw)
+    } else {
+        0
+    }
+}
+
+/// Whether `format` is an integer DXGI format (`*_UINT` / `*_SINT`).
+fn is_integer_format(format: u32) -> bool {
+    matches!(
+        format,
+        3 | 4
+            | 7
+            | 8
+            | 12
+            | 14
+            | 17
+            | 18
+            | 21
+            | 25
+            | 30
+            | 32
+            | 36
+            | 38
+            | 42
+            | 43
+            | 47
+            | 50
+            | 52
+            | 57
+            | 59
+            | 62
+            | 64
+    )
+}
+
 /// [`Kin`] of the view `old`, which a slot shows, and `new`.
 fn kin(old: &View, new: &View) -> Kin {
     if same_placed_texture(old, new) {
         return Kin::Same;
+    }
+    if anti_flicker() {
+        let old_placed = matches!(old, View::Placed(false, ..));
+        let new_placed = matches!(new, View::Placed(false, ..));
+        let old_shader = matches!(old, View::Shader(..));
+        let new_shader = matches!(new, View::Shader(..));
+        if (old_placed && new_shader) || (old_shader && new_placed) {
+            return Kin::None;
+        }
+        if is_integer_format(view_dxgi_format(old)) != is_integer_format(view_dxgi_format(new)) {
+            return Kin::None;
+        }
     }
     if let (View::Placed(false, a, from), View::Placed(false, b, to)) = (old, new) {
         if a[0] == 1 || b[0] == 1 || from[1] != to[1] {
@@ -5143,10 +5360,42 @@ fn kin(old: &View, new: &View) -> Kin {
 }
 
 /// Which texture a slot that is written with a view of another goes on
-/// showing until the new one is made and its upload has run: 1: one of the
-/// same kind in another place or size (2 would be any of the same dimension;
-/// with 0 it reads as zeros, then as the neutral texture).
-const KEEP_SHOWN: u8 = 1;
+/// showing until the new one is made and its upload has run
+/// (`VICTORY_KEEP_SHOWN`): unset or 1: one of the same kind in another place
+/// or size, while the card has room; 2: any of the same dimension, and one
+/// of the same kind even while the card is short of room (keeping a texture
+/// that is already there costs nothing; dropping it made it black for a
+/// moment); 0: none, it reads as zeros, then as the neutral texture. 2 is
+/// jaxe's (eikkapine/jaxe, `JAXE_KEEP_SHOWN=2` and its `room_ok`,
+/// GPL-3.0-or-later).
+fn keep_shown() -> u8 {
+    static KEEP: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| {
+        let keep = std::env::var("VICTORY_KEEP_SHOWN")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .filter(|v| *v <= 2)
+            .unwrap_or(1);
+        if keep != 1 {
+            tracing::info!(
+                keep,
+                "slots written with another texture keep what they show (VICTORY_KEEP_SHOWN)"
+            );
+        }
+        keep
+    })
+}
+
+/// Whether a slot written with a view of a texture of kin `kin` to the one
+/// it shows goes on showing that one ([`keep_shown`]).
+fn keeps(kin: Kin) -> bool {
+    keeps_with(kin, keep_shown(), crate::resource::room_lately())
+}
+
+/// [`keeps`] by the setting and whether the card had room lately.
+fn keeps_with(kin: Kin, keep: u8, room: bool) -> bool {
+    kin.kept(keep) && (room || keep >= 2 && matches!(kin, Kin::Moved | Kin::Sized))
+}
 
 /// Slots that showed a texture and were written with a view of another,
 /// since the start, by [`Kin`] (moved, sized, other, none), and those of
@@ -6412,5 +6661,63 @@ mod tests {
         let last = first + heap.dynamic - 1;
         heap.release(last, 1);
         assert_eq!(heap.dynamic(2), None);
+    }
+
+    #[test]
+    fn from_level_raises_most_detailed_mip_and_min_lod() {
+        let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+            ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D12_TEX2D_SRV {
+                    MostDetailedMip: 0,
+                    MipLevels: 10,
+                    PlaneSlice: 0,
+                    ResourceMinLODClamp: 0.0,
+                },
+            },
+            ..Default::default()
+        };
+        super::from_level(&mut desc, 3);
+        // SAFETY: the member its dimension says.
+        let t = unsafe { desc.Anonymous.Texture2D };
+        assert_eq!(
+            (t.MostDetailedMip, t.MipLevels, t.ResourceMinLODClamp),
+            (3, 7, 3.0)
+        );
+        // A view that begins later already, and all levels (u32::MAX), stay so.
+        let mut later = desc;
+        later.Anonymous.Texture2D = D3D12_TEX2D_SRV {
+            MostDetailedMip: 5,
+            MipLevels: u32::MAX,
+            PlaneSlice: 0,
+            ResourceMinLODClamp: 0.0,
+        };
+        super::from_level(&mut later, 3);
+        // SAFETY: as above.
+        let t = unsafe { later.Anonymous.Texture2D };
+        assert_eq!((t.MostDetailedMip, t.MipLevels), (5, u32::MAX));
+    }
+
+    #[test]
+    fn with_keep_shown_2_a_slot_keeps_its_texture_while_the_card_is_short() {
+        use super::{Kin, keeps_with};
+        // As before (1): kept only while the card has room.
+        assert!(keeps_with(Kin::Moved, 1, true));
+        assert!(!keeps_with(Kin::Moved, 1, false));
+        assert!(!keeps_with(Kin::Other, 1, true));
+        // 2: of the same kind also when short; others of the dimension with room.
+        assert!(keeps_with(Kin::Moved, 2, false) && keeps_with(Kin::Sized, 2, false));
+        assert!(!keeps_with(Kin::Other, 2, false) && keeps_with(Kin::Other, 2, true));
+        assert!(!keeps_with(Kin::None, 2, true));
+        // 0: never.
+        assert!(!keeps_with(Kin::Moved, 0, true));
+    }
+
+    #[test]
+    fn the_neutral_texture_is_mid_grey_with_its_alpha() {
+        assert_eq!(super::neutral_pixel(0x80), [0x80, 0x80, 0x80, 0x80]);
+        // Under a half: cut out where a shader tests alpha against 0.5.
+        assert_eq!(super::neutral_pixel(127), [0x80, 0x80, 0x80, 0x7f]);
+        assert!(f32::from(super::neutral_pixel(127)[3]) / 255.0 < 0.5);
     }
 }

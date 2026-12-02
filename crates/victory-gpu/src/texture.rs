@@ -1723,6 +1723,7 @@ impl Staging {
         }
         last.levels.resize(self.footprints.len(), Level::default());
         let mut dirty = 0u32;
+        let mut copied = 0u32;
         let mut bytes = 0;
         let mut cached = None;
         with_read(self.read, |tiled| {
@@ -1756,6 +1757,7 @@ impl Staging {
                     bytes += hi - lo;
                     cached = Some((lo, hi));
                 }
+                copied |= 1 << i;
                 let hash = digest(&tiled[lo..hi]);
                 if level.hash != Some(hash) {
                     if same {
@@ -1771,6 +1773,21 @@ impl Staging {
                 }
                 level.version = if sealed { version } else { 0 };
                 level.checked = frame;
+            }
+            if dirty != 0 && fill_zero_mips() {
+                for (i, &(lo, hi, _, _)) in parts.iter().enumerate().take(self.footprints.len()) {
+                    if copied & (1 << i) == 0 && cached != Some((lo, hi)) {
+                        crate::host::copy_mapped(
+                            tiled[lo..hi].as_mut_ptr(),
+                            self.memory.wrapping_add(lo),
+                            hi - lo,
+                            false,
+                        );
+                        bytes += hi - lo;
+                        cached = Some((lo, hi));
+                    }
+                }
+                dirty |= self.fill_zero_top_mips(tiled, committed(self.memory, self.read));
             }
         });
         last.hash = if self.footprints.len() == 1 && parts[0].0 == 0 && parts[0].1 == self.read {
@@ -1882,7 +1899,7 @@ impl Staging {
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
+                self.detile(read, false);
             });
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
@@ -1964,7 +1981,7 @@ impl Staging {
                 if read.iter().all(|&b| b == 0) {
                     return false;
                 }
-                self.detile(read);
+                self.detile(read, false);
                 true
             });
             #[cfg(feature = "diagnostics")]
@@ -1989,7 +2006,7 @@ impl Staging {
                 last.hash = Some(hash);
                 last.print = print_of(tiled, Some(hash)).0;
                 found_blind();
-                self.detile(tiled);
+                self.detile(tiled, true);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
@@ -2012,14 +2029,14 @@ impl Staging {
         last.hash = Some(hash);
         last.print = print_of(tiled, Some(hash)).0;
         found_blind();
-        self.detile(tiled);
+        self.detile(tiled, true);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
     }
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
-    fn detile(&self, tiled: &[u8]) {
+    fn detile(&self, tiled: &[u8], fully_mapped: bool) {
         self.dirty_levels
             .store(u32::MAX, std::sync::atomic::Ordering::Release);
         self.dirty.store(true, std::sync::atomic::Ordering::Release);
@@ -2036,6 +2053,213 @@ impl Staging {
                 return;
             }
         }
+        let _ = self.fill_zero_top_mips(tiled, fully_mapped);
+    }
+
+    fn fill_zero_top_mips(&self, tiled: &[u8], fully_mapped: bool) -> u32 {
+        if !fill_zero_mips() {
+            return 0;
+        }
+        if self.layout.desc.dimension == victory_formats::texture::Dimension::Tex3d {
+            return 0;
+        }
+        let mips_here = self.mips.saturating_sub(self.first) as usize;
+        if mips_here <= 1 {
+            return 0;
+        }
+        let block = self.layout.desc.block.max(1) as usize;
+        let elem = self.layout.desc.element_bytes as usize;
+        if elem == 0 || elem > 16 {
+            return 0;
+        }
+        let slices = self.footprints.len().min(self.rows.len()) / mips_here;
+        if slices == 0 {
+            return 0;
+        }
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum MipStatus {
+            Complete,
+            Zero,
+            Unmapped,
+        }
+
+        thread_local! {
+            static SCRATCH: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+        }
+
+        let mip_status_fast = |mip: u32| -> Option<MipStatus> {
+            let m = self.layout.mips.get(mip as usize)?;
+            if m.tail.is_none() && self.layout.slices == 1 {
+                let lo = m.offset as usize;
+                let span = (m.pitch as usize)
+                    .saturating_mul(m.rows as usize)
+                    .saturating_mul(elem);
+                let hi = lo.saturating_add(span).min(tiled.len());
+                if lo >= tiled.len() || hi <= lo {
+                    return Some(MipStatus::Zero);
+                }
+                if all_zero(&tiled[lo..hi]) {
+                    return Some(MipStatus::Zero);
+                }
+                if !fully_mapped && !gpu_mapped(self.memory.wrapping_add(lo), hi - lo) {
+                    return Some(MipStatus::Unmapped);
+                }
+                Some(MipStatus::Complete)
+            } else {
+                None
+            }
+        };
+
+        let mip_status_detile = |mip: u32, slice: u32, scratch: &mut Vec<u8>| -> Option<MipStatus> {
+            let m = self.layout.mips.get(mip as usize)?;
+            let bw = m.width.max(1) as usize;
+            let bh = m.height.max(1) as usize;
+            let row_bytes = bw.checked_mul(elem)?;
+            let need = row_bytes.checked_mul(bh)?;
+            scratch.resize(need, 0);
+            self.layout
+                .detile(tiled, mip, slice, &mut scratch[..need], row_bytes, need)
+                .ok()?;
+            Some(if all_zero(&scratch[..need]) {
+                MipStatus::Zero
+            } else {
+                MipStatus::Complete
+            })
+        };
+
+        let mut filled = 0u32;
+
+        for slice in 0..slices {
+            // Fast path: if mip 0 (`self.first`) is already complete in cached RAM, skip immediately.
+            let top_status = match mip_status_fast(self.first) {
+                Some(s) => s,
+                None => SCRATCH.with(|cell| {
+                    let mut scratch = cell.borrow_mut();
+                    mip_status_detile(self.first, slice as u32, &mut scratch)
+                        .unwrap_or(MipStatus::Complete)
+                }),
+            };
+            if top_status == MipStatus::Complete {
+                continue;
+            }
+
+            filled |= SCRATCH.with(|cell| {
+                let mut scratch = cell.borrow_mut();
+                let mut unmapped = top_status == MipStatus::Unmapped;
+                let mut first_good_local = None;
+                for local_m in 1..mips_here {
+                    let mip = self.first + local_m as u32;
+                    let status = match mip_status_fast(mip) {
+                        Some(s) => s,
+                        None => match mip_status_detile(mip, slice as u32, &mut scratch) {
+                            Some(s) => s,
+                            None => return 0,
+                        },
+                    };
+                    match status {
+                        MipStatus::Complete => {
+                            first_good_local = Some(local_m);
+                            break;
+                        }
+                        MipStatus::Unmapped => {
+                            unmapped = true;
+                        }
+                        MipStatus::Zero => {}
+                    }
+                }
+                let Some(fg) = first_good_local else {
+                    return 0;
+                };
+                let first_good = self.first + fg as u32;
+                let Some(src_mip) = self.layout.mips.get(first_good as usize) else {
+                    return 0;
+                };
+                let src_bw = src_mip.width.max(1) as usize;
+                let src_bh = src_mip.height.max(1) as usize;
+                let Some(src_row_pitch) = src_bw.checked_mul(elem) else {
+                    return 0;
+                };
+                let Some(src_len) = src_row_pitch.checked_mul(src_bh) else {
+                    return 0;
+                };
+                scratch.resize(src_len, 0);
+                if self
+                    .layout
+                    .detile(
+                        tiled,
+                        first_good,
+                        slice as u32,
+                        &mut scratch[..src_len],
+                        src_row_pitch,
+                        src_len,
+                    )
+                    .is_err()
+                {
+                    return 0;
+                }
+
+                let reason = if unmapped {
+                    "unmapped_top_mip"
+                } else {
+                    "zero_top_mip"
+                };
+                let count = ZERO_TOP_MIPS[usize::from(unmapped)]
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                    + 1;
+                if count <= 16 || count.is_power_of_two() {
+                    tracing::info!(
+                        width = self.shape[0],
+                        height = self.shape[1],
+                        format = self.shape[2],
+                        mips = self.shape[3],
+                        first = self.first,
+                        first_good,
+                        slice,
+                        reason,
+                        count,
+                        "filled incomplete top mips from lower mip (VICTORY_FILL_ZERO_MIPS)"
+                    );
+                }
+
+                let mut mask = 0u32;
+                for m in 0..fg {
+                    let idx = slice * mips_here + m;
+                    let dst_fp = &self.footprints[idx];
+                    let dst_rows = self.rows[idx] as usize;
+                    let dst_pitch = dst_fp.Footprint.RowPitch as usize;
+                    let dst_bw = (dst_fp.Footprint.Width as usize).div_ceil(block).max(1);
+                    let dst_bh = dst_rows.max(1);
+                    let dst_offset = dst_fp.Offset as usize;
+                    let dst_avail = (self.bytes as usize).saturating_sub(dst_offset);
+                    if dst_avail == 0 {
+                        continue;
+                    }
+                    // SAFETY: `dst_offset..dst_offset + dst_avail` lies strictly within
+                    // `self.bytes` of the mapped staging buffer; `upsample_nearest_blocks`
+                    // only writes to `dst` (never reads Write-Combined memory).
+                    let dst = unsafe {
+                        std::slice::from_raw_parts_mut(self.data.add(dst_offset), dst_avail)
+                    };
+                    upsample_nearest_blocks(
+                        &scratch[..src_len],
+                        src_bw,
+                        src_bh,
+                        dst,
+                        dst_bw,
+                        dst_bh,
+                        dst_pitch,
+                        elem,
+                    );
+                    if idx < 32 {
+                        mask |= 1u32 << idx;
+                    }
+                }
+                mask
+            });
+        }
+
+        filled
     }
 
     fn detile_part(
@@ -2161,6 +2385,68 @@ fn print_of(bytes: &[u8], full: Option<Digest>) -> (u64, bool) {
 fn all_zero(bytes: &[u8]) -> bool {
     let (words, rest) = bytes.as_chunks::<8>();
     words.iter().all(|w| u64::from_ne_bytes(*w) == 0) && rest.iter().all(|&b| b == 0)
+}
+
+fn fill_zero_mips() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FILL_ZERO_MIPS"))
+}
+
+static ZERO_TOP_MIPS: [std::sync::atomic::AtomicU64; 2] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Nearest-block upsamples a tightly-packed source mip (`src_bw` x `src_bh`
+/// blocks, `elem` bytes per block) into a destination subresource slice `dst`
+/// (`dst_bw` x `dst_bh` blocks, `dst_pitch` bytes per block row).
+///
+/// Write-only on `dst` (safe for Write-Combined upload heap memory). Any block
+/// whose write would exceed `dst.len()` is skipped.
+#[allow(clippy::too_many_arguments)]
+fn upsample_nearest_blocks(
+    src: &[u8],
+    src_bw: usize,
+    src_bh: usize,
+    dst: &mut [u8],
+    dst_bw: usize,
+    dst_bh: usize,
+    dst_pitch: usize,
+    elem: usize,
+) {
+    if src_bw == 0 || src_bh == 0 || dst_bw == 0 || dst_bh == 0 || elem == 0 {
+        return;
+    }
+    let Some(src_row_pitch) = src_bw.checked_mul(elem) else {
+        return;
+    };
+    let Some(src_need) = src_bh.checked_mul(src_row_pitch) else {
+        return;
+    };
+    if src.len() < src_need {
+        return;
+    }
+    for by in 0..dst_bh {
+        let sy = (by * src_bh) / dst_bh;
+        let src_row = sy * src_row_pitch;
+        let Some(dst_row) = by.checked_mul(dst_pitch) else {
+            break;
+        };
+        for bx in 0..dst_bw {
+            let Some(dst_off) = bx.checked_mul(elem).and_then(|x| dst_row.checked_add(x)) else {
+                break;
+            };
+            let Some(dst_end) = dst_off.checked_add(elem) else {
+                break;
+            };
+            if dst_end > dst.len() {
+                break;
+            }
+            let sx = (bx * src_bw) / dst_bw;
+            let src_off = src_row + sx * elem;
+            dst[dst_off..dst_end].copy_from_slice(&src[src_off..src_off + elem]);
+        }
+    }
 }
 
 /// The [`fingerprint`] of `len` bytes that all read zero.
@@ -3230,5 +3516,61 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+}
+
+#[cfg(test)]
+mod zero_top_mip_tests {
+    use super::upsample_nearest_blocks;
+
+    #[test]
+    fn upsamples_2x2_to_4x4_with_non_tight_pitch() {
+        const ELEM: usize = 8;
+        const DST_PITCH: usize = 256;
+        let b00 = [0x11u8; ELEM];
+        let b01 = [0x22u8; ELEM];
+        let b10 = [0x33u8; ELEM];
+        let b11 = [0x44u8; ELEM];
+
+        let mut src = Vec::with_capacity(4 * ELEM);
+        src.extend_from_slice(&b00);
+        src.extend_from_slice(&b01);
+        src.extend_from_slice(&b10);
+        src.extend_from_slice(&b11);
+
+        // Unpadded last row, matching D3D12 staging buffer layout.
+        let mut dst = vec![0xEEu8; 3 * DST_PITCH + 4 * ELEM];
+        upsample_nearest_blocks(&src, 2, 2, &mut dst, 4, 4, DST_PITCH, ELEM);
+
+        let expected = [
+            [b00, b00, b01, b01],
+            [b00, b00, b01, b01],
+            [b10, b10, b11, b11],
+            [b10, b10, b11, b11],
+        ];
+        for (by, row) in expected.iter().enumerate() {
+            let row_start = by * DST_PITCH;
+            for (bx, block) in row.iter().enumerate() {
+                let off = row_start + bx * ELEM;
+                assert_eq!(&dst[off..off + ELEM], block, "block ({bx}, {by})");
+            }
+            if by < 3 {
+                assert!(
+                    dst[row_start + 4 * ELEM..row_start + DST_PITCH]
+                        .iter()
+                        .all(|&b| b == 0xEE),
+                    "padding bytes on row {by} must remain untouched"
+                );
+            }
+        }
+
+        // Truncated destination must not panic or write out of bounds.
+        let mut short_dst = vec![0xAAu8; DST_PITCH + ELEM];
+        upsample_nearest_blocks(&src, 2, 2, &mut short_dst, 4, 4, DST_PITCH, ELEM);
+        assert_eq!(&short_dst[0..ELEM], &b00);
+        assert_eq!(&short_dst[ELEM..2 * ELEM], &b00);
+        assert_eq!(&short_dst[2 * ELEM..3 * ELEM], &b01);
+        assert_eq!(&short_dst[3 * ELEM..4 * ELEM], &b01);
+        assert_eq!(&short_dst[DST_PITCH..DST_PITCH + ELEM], &b00);
     }
 }
