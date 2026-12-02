@@ -129,6 +129,11 @@ for the default passes and `VICTORY_SHADER_OPT=191` to add the experimental
 pass. The shader cache keys include this setting. Compare the same capture
 with warm pipelines and check both the resulting image and GPU frame time.
 
+### Compare BVH arena update batching
+
+The arena update prelude batches independent page updates by default.
+Set `VICTORY_BVH_ARENA_BATCH=0` to restore one UAV barrier per update.
+
 ### Compare an Xbox frame with a Victory recording
 
 The diagnostics build can compare the images in a completed `VICTORY_RECORD`
