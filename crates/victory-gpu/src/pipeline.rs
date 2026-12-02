@@ -1016,6 +1016,8 @@ static FUNCTIONS: Table<24> = {
     Table(f)
 };
 
+#[cfg(any(windows, test))]
+mod flush;
 #[cfg(windows)]
 pub(crate) mod host;
 #[cfg(windows)]

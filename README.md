@@ -49,7 +49,7 @@ git clone https://github.com/Lciarallo/VIctory-xmem.git
 cd VIctory-xmem
 ./setup.sh
 ./setup.sh fsr4
-echo 'GAME=/path/to/your/dump' > run.conf
+# The first run asks for your game folder and writes run.conf (or write GAME=/path/to/your/dump in it)
 ./run.sh shaders
 ./play-best.sh
 ```
@@ -65,6 +65,7 @@ You can override settings directly when calling `./play-best.sh` or `./run.sh`:
 | Setting | Effect |
 |---------|--------|
 | `RT=1` (`VICTORY_BVH_BUILDER=1`) | Enable ray tracing (`VICTORY_BVH_BUILDER=0` disables it) |
+| `VICTORY_PILLARBOX=1` | With `VICTORY_FULLSCREEN=1`, black bars on a screen that is not 16:9 (ultrawide); uses a little more VRAM |
 | `VICTORY_BVH_HARDWARE=0` | Ray tracing without the card's own node test |
 | `CONSOLE=series-s` | Series S profile (default in `play-best.sh`: `series-x`) |
 | `OUT=3840x2160` (`VICTORY_OUTPUT`) | FSR output / render size (default in `play-best.sh`: `2560x1440`) |
@@ -86,10 +87,17 @@ You can override settings directly when calling `./play-best.sh` or `./run.sh`:
 | `VICTORY_UI_PLANE=3840x2160` | Separate 4K HUD plane, including with host FSR |
 | `VICTORY_FSR_HOST=1` | FSR 4 for the title's own upscaling at its own sizes, any profile (Series S: 720p to 1080p), after `./setup.sh fsr4` |
 | `VICTORY_PRESENT_TIMING=1` | Log time spent in Present, successful render presents, SDK-generated frames and DXGI display timestamps where available |
+| `VICTORY_LOD_SCALE=0.35` | How far detailed models reach: 1.0 (the title's) is 1,000 m, 0.1 is 145 m. 0.05 to 1.0; fewer draws, more pop-in |
+| `VICTORY_SMALL_CULL=2.5` | Small objects go sooner the higher it is (the title's 1.0; 0.25 to 16) |
+| `VICTORY_VEHICLE_LOD_BIAS=0.5` | Simpler distant vehicles the higher it is (the title's 0.0; -2 to 4) |
 | `VICTORY_SKIP_BINK=1` | Skip the title's movies that play once (logos, intro); `all` skips the looping menu backgrounds too (they stay dark). Off by default |
 | `VICTORY_WARM=0` | Open the game without preparing pipelines first; they are made at first use |
 | `VICTORY_PLACED_COPIED=1` | Share GPU-written mips with compatible placed views, including views made after a copy. Off by default |
 | `VICTORY_KEEP_GPU_WRITTEN=1` | Preserve individual GPU-written mips through deferred title uploads. Enabled by `VICTORY_PLACED_COPIED=1` unless explicitly set to `0` |
+| `VICTORY_PANEL=full` | Performance panel: `full` (everything), `compact` (graph and a summary line), `fps` (just the frame rate) or `off`. `F3` hides it, `Shift+F3` steps through the modes; the in-game menu changes it at once |
+| `VICTORY_LOG=warn` | How much VIctory logs: `info` (default), `warn`, `error` or `off`; quieter runs format and write less text. Also takes a filter such as `victory_gpu=warn,info`. `VERBOSE=1` turns the Wine, vkd3d-proton and DXVK lines back on |
+| `VICTORY_MENU=1` | In-game settings menu on `F1` (off by default): Up/Down select, Left/Right change, Del clear. It edits the settings in this table, saves them at once to `local/menu.conf` (read after `run.conf`), and they apply at the next start (the menu's "Save and restart game" row restarts for you, "Quit game" closes it). Every setting, with its description and default, is listed in `run.conf.default`: add a switch there and it appears in the menu |
+| `LSFGVK_PROFILE=<profile>` | [lsfg-vk](https://lsfg-vk.dev) 2.x frame generation with that profile of its `conf.toml` (`LSFG_PROCESS=<entry>` for lsfg-vk 1.0). Off by default |
 | `GAMESCOPE=0` | Run without `gamescope` |
 | `SAFE=1` (`./run.sh play SAFE=1`) | Without the newer, faster paths |
 | `MUTE=1` (`./run.sh play MUTE=1`) | No sound |
