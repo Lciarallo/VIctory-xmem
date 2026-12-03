@@ -3387,6 +3387,20 @@ pub(crate) fn report_line(frames: f64) {
              soon go: {short}; of the other bottom-level ones: {long}",
             if arena_on() { "on" } else { "off" },
         );
+        let d = |i: usize| DEFRAG[i].load(Ordering::Relaxed);
+        tracing::info!(
+            "hardware RT structures moved out of blocks nearly empty (VICTORY_HW_RT_DEFRAG, {}): blocks being \
+             emptied {}; card points that moved some {}, moved {} ({} MB), left where they were {}, not moved for \
+             want of room elsewhere {}; {} ms",
+            if defrag_on() { "on" } else { "off" },
+            d(6),
+            d(0),
+            d(1),
+            d(2) >> 20,
+            d(3),
+            d(4),
+            d(5) / 1000,
+        );
         // (Here too, for when no list gives a piece back any more.)
         let (spare, sizes, low, gone, idle) = {
             let mut leases = mgr.leases.lock().unwrap_or_else(|e| e.into_inner());
@@ -3645,6 +3659,30 @@ pub(crate) fn report_line(frames: f64) {
         o(3),
         o(4),
         o(5),
+    );
+    let ages = unnamed_pass(mgr);
+    let u = |i: usize| UNNAMED[i].load(Ordering::Relaxed);
+    let mb = |b: u64| b >> 20;
+    tracing::info!(
+        "hardware RT BLASes of the map by the last time a TLAS named them: under 10 s {} ({} MB), 10 to 60 s {} \
+         ({} MB), 1 to 5 min {} ({} MB), longer {} ({} MB); let go for going unnamed (VICTORY_HW_RT_EVICT_S={}): {} \
+         ({} MB), named again after {}, passes short of room {}; instance looks {} (unreadable {}, {} ms)",
+        ages[0].0,
+        mb(ages[0].1),
+        ages[1].0,
+        mb(ages[1].1),
+        ages[2].0,
+        mb(ages[2].1),
+        ages[3].0,
+        mb(ages[3].1),
+        evict_after_ms().map_or(0, |ms| ms / 1000),
+        u(0),
+        mb(u(1)),
+        u(2),
+        u(6),
+        u(3),
+        u(4),
+        u(5) / 1000,
     );
     // Values, not dispatches: each position of a class and each triangle,
     // every time a build is given it (decoded meshlet indices kept for the
@@ -4774,6 +4812,103 @@ impl HwRtManager {
         done as usize
     }
 
+    /// At a card point: the structures that stay, in the blocks being
+    /// emptied ([`defrag_pick`]), cloned into pieces of other blocks
+    /// recorded into `l` ([`DEFRAG_BYTES`] at most), each put in its place
+    /// in the ledger (the old one its alias) and in the tap's map; the old
+    /// ones go past this submission. How many were recorded.
+    fn defrag(
+        &self,
+        l: &ID3D12GraphicsCommandList4,
+        tickets: &HashMap<u64, Arc<Ticket>>,
+        registry: &mut HashMap<u64, TapEntry>,
+        ledger: &mut Ledger<Arc<HostAs>>,
+        now: u64,
+    ) -> usize {
+        let started = std::time::Instant::now();
+        DEFRAG_SCANNED.store(now, Ordering::Relaxed);
+        let set = crate::pool::Lived::Long;
+        let emptied = defrag_pick(&crate::pool::structure_blocks_out(set));
+        crate::pool::drain_structures(set, &emptied);
+        DEFRAG[6].store(emptied.len() as u64, Ordering::Relaxed);
+        if emptied.is_empty() {
+            return 0;
+        }
+        DEFRAG[0].fetch_add(1, Ordering::Relaxed);
+        let in_emptied = |host: &HostAs| {
+            host.mem()
+                .and_then(|m| m.kept.piece.as_ref())
+                .is_some_and(|p| p.lived() == set && emptied.contains(&p.block()))
+        };
+        let found: Vec<u64> = registry
+            .iter()
+            .filter(|(_, e)| e.host.kind == AsKind::Blas && in_emptied(&e.host))
+            .map(|(&va, _)| va)
+            .collect();
+        let (mut moved, mut bytes, mut left, mut no_room) = (0u64, 0u64, 0u64, 0u64);
+        for va in found {
+            if bytes >= DEFRAG_BYTES {
+                break;
+            }
+            let Some(e) = registry.get(&va) else { continue };
+            let old = e.host.clone();
+            let placed = ledger
+                .map
+                .get(&va)
+                .filter(|p| p.blas && p.serial == old.serial && p.seq == e.last_seq && p.flags & FLAG_ALLOW_UPDATE == 0)
+                .cloned();
+            let (Some(p), false) = (placed, tickets.contains_key(&va)) else {
+                left += 1;
+                continue;
+            };
+            let Some((from_va, size)) = old.mem().map(|m| (m.gpu_va, m.size)) else { continue };
+            let Ok(new) = moved_blas(&self.device, &old, size) else {
+                no_room += 1;
+                break;
+            };
+            let Some((to_va, outside)) = new.mem().map(|m| (m.gpu_va, !in_emptied(&new) && m.kept.piece.is_some()))
+            else {
+                continue;
+            };
+            if !outside {
+                // (Nothing names it: it goes now.)
+                no_room += 1;
+                break;
+            }
+            // SAFETY: an open list, the first of the submission; the old
+            // structure, as the ledger has it here, is retired past it, the
+            // new one is named by the ledger from here; the sizes match.
+            unsafe {
+                l.ResourceBarrier(&[uav_barrier()]);
+                l.CopyRaytracingAccelerationStructure(
+                    to_va,
+                    from_va,
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+                );
+                l.ResourceBarrier(&[uav_barrier()]);
+            }
+            let event = Event::Compacted { va, from: old.serial, placed: Placed { serial: new.serial, host: new.clone(), ..p } };
+            if !ledger.event(&event) {
+                // (Decided against this map under its lock: never.)
+                say_wrong_source(ledger, &event);
+                retire(new);
+                continue;
+            }
+            if let Some(e) = registry.get_mut(&va) {
+                e.host = new;
+            }
+            retire(old);
+            moved += 1;
+            bytes += size;
+        }
+        DEFRAG[1].fetch_add(moved, Ordering::Relaxed);
+        DEFRAG[2].fetch_add(bytes, Ordering::Relaxed);
+        DEFRAG[3].fetch_add(left, Ordering::Relaxed);
+        DEFRAG[4].fetch_add(no_room, Ordering::Relaxed);
+        DEFRAG[5].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        moved as usize
+    }
+
     /// The updatable structure at `va` built again in full from its kept
     /// inputs, without `ALLOW_UPDATE` and with `ALLOW_COMPACTION`, into a
     /// structure of its own recorded into `l`; that one put in its place in
@@ -4954,7 +5089,15 @@ impl HwRtManager {
     /// indirect arguments and the list's [`RemapCell`]; none for a TLAS of
     /// no instances), then the TLAS noted as written. It keeps the BLASes
     /// the table names until its next build.
-    fn tlas_step(&self, seq: u64, va: u64, dest: &Arc<HostAs>, remap: Option<(ArgsAt, &RemapCell)>) {
+    fn tlas_step(
+        &self,
+        seq: u64,
+        va: u64,
+        dest: &Arc<HostAs>,
+        remap: Option<(ArgsAt, &RemapCell)>,
+        instances: (u64, u32),
+    ) {
+        note_named(va, instances.0, instances.1);
         let started = std::time::Instant::now();
         let named = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -6123,9 +6266,10 @@ impl HwRtManager {
         // Its step: the remap's table from the ledger as it stands at this
         // place in the card's order, then the TLAS noted as written there.
         let va = b.dest_va;
+        let instances = if remapped { (b.instance_descs_va, n) } else { (0, 0) };
         list.defer_host(move || {
             if let Some(mgr) = manager() {
-                mgr.tlas_step(seq, va, &dest_as, remap.as_ref().map(|(args, cell)| (*args, &**cell)));
+                mgr.tlas_step(seq, va, &dest_as, remap.as_ref().map(|(args, cell)| (*args, &**cell)), instances);
             }
         });
         STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -6640,6 +6784,249 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
     Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.kept.own().clone()))
 }
 
+// ---------------------------------------------------------------------------
+// Moving structures out of blocks nearly empty
+// ---------------------------------------------------------------------------
+//
+// Bottom-level structures are cut from blocks of 64 MB (`crate::pool::
+// structure`), and a block goes back to the card only once every structure
+// in it has gone. With BLASes let go for going unnamed, 28 blocks (1.8 GB of
+// the card) held 0.3 GB of structures at the end of a city drive: a few
+// structures left in each kept them all. `VICTORY_HW_RT_DEFRAG=1` moves the
+// structures that stay (not updatable) out of the blocks less than a quarter
+// full, at card points ([`interlude`]): each is cloned into a piece of
+// another block and put in its place in the ledger and the tap's map, as a
+// compaction's is; the old one goes past the submission, and the block with
+// it once it is empty.
+
+/// `VICTORY_HW_RT_DEFRAG=1` (off by default).
+fn defrag_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_DEFRAG").is_some_and(|v| v == "1"))
+}
+
+/// A look at the blocks no more often than this.
+const DEFRAG_SCAN_MS: u64 = 500;
+/// The most bytes of structures moved at one card point.
+const DEFRAG_BYTES: u64 = 32 << 20;
+static DEFRAG_SCANNED: AtomicU64 = AtomicU64::new(0);
+
+/// 0 card points that found blocks to empty, 1 structures moved, 2 their
+/// bytes, 3 left where they were (a write tapped and not on the card yet,
+/// updatable, or a compaction waiting), 4 not moved for want of a piece
+/// outside the blocks being emptied, 5 microseconds spent, 6 blocks being
+/// emptied at the last look.
+static DEFRAG: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+fn defrag_due(now: u64) -> bool {
+    defrag_on() && arena_on() && now.saturating_sub(DEFRAG_SCANNED.load(Ordering::Relaxed)) >= DEFRAG_SCAN_MS
+}
+
+/// The blocks of structures that live long to be emptied: those under a
+/// quarter full, when the free room in all of them comes to two blocks or
+/// more (`outs`: each block's bytes out, as [`crate::pool::structure_blocks_out`]).
+fn defrag_pick(outs: &[Option<u64>]) -> Vec<usize> {
+    let block = crate::pool::BLOCK;
+    let free: u64 = outs.iter().flatten().map(|&o| block.saturating_sub(o)).sum();
+    if free < 2 * block {
+        return Vec::new();
+    }
+    outs.iter().enumerate().filter_map(|(i, o)| o.filter(|&o| o < block / 4).map(|_| i)).collect()
+}
+
+/// A BLAS like `old` (its content, origin and what was built in it) with a
+/// buffer of `size` bytes of its own made now: where `old` is moved to.
+fn moved_blas(device: &ID3D12Device, old: &HostAs, size: u64) -> windows::core::Result<Arc<HostAs>> {
+    let origin = old.origin();
+    let mem = host_mem(device, size, origin)?;
+    let new = Arc::new(HostAs {
+        kind: AsKind::Blas,
+        origin: AtomicU8::new(origin as u8),
+        serial: next_serial(),
+        content: old.content,
+        writes: Mutex::new(Writes::default()),
+        mem: OnceLock::from(mem),
+        refs: Mutex::new(None),
+        built: Mutex::new(old.built.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+        updated: AtomicU64::new(0),
+        updates: AtomicU64::new(0),
+        read: AtomicU64::new(old.read.load(Ordering::Relaxed)),
+        demotions: AtomicU64::new(0),
+        asleep: AtomicBool::new(false),
+        uncaptured: AtomicU8::new(old.uncaptured.load(Ordering::Relaxed)),
+    });
+    new.carry(old);
+    Ok(new)
+}
+
+// ---------------------------------------------------------------------------
+// BLASes no TLAS names any more
+// ---------------------------------------------------------------------------
+//
+// A host BLAS goes only when the title frees its memory or builds over it.
+// In a long drive through a dense city 16,722 stayed alive (4.8 GB of the
+// card, from 0.4 GB twenty minutes before), the card went past its budget,
+// the texture copies were let go to make room and the frame rate fell to
+// 3-9 fps. What the title's TLASes name is read here (the instances' BLAS
+// addresses, as the remap reads them), so the report says how long the map's
+// BLASes have gone unnamed, and `VICTORY_HW_RT_EVICT_S` lets go of those
+// unnamed for that many seconds, as if their memory was freed.
+
+/// Each console BLAS address seen in a TLAS's instances, or first looked at
+/// by [`unnamed_pass`], with the ms ([`now_ms`]) of that time.
+static NAMED: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+/// The ms of the last look at the instances of each TLAS address.
+static NAME_LOOKS: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+/// Addresses let go by [`unnamed_pass`], to count those named again.
+static EVICTED_AT: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+
+/// 0 BLASes let go for going unnamed, 1 their host bytes, 2 of them named
+/// again by a TLAS later (an instance the remap leaves out until the title
+/// builds that BLAS again), 3 looks at a TLAS's instances, 4 looks that
+/// could not read them, 5 microseconds spent looking, 6 report passes that
+/// found the card short of room.
+static UNNAMED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+/// A TLAS's instances are looked at no more often than this.
+const NAME_LOOK_MS: u64 = 1000;
+
+/// `VICTORY_HW_RT_EVICT_S=<s>` (off by default, 0 or unset): while the card
+/// is short of room (the texture side's band 2 or 3, where it lets idle
+/// texture copies go within 2 s), a BLAS no TLAS named for this many seconds
+/// goes as if its memory was freed. At least 10.
+fn evict_after_ms() -> Option<u64> {
+    static AFTER: OnceLock<Option<u64>> = OnceLock::new();
+    *AFTER.get_or_init(|| {
+        let s = std::env::var("VICTORY_HW_RT_EVICT_S").ok()?.trim().parse::<u64>().ok()?;
+        (s > 0).then(|| s.max(10) * 1000)
+    })
+}
+
+/// The BLAS addresses of `n` instances of 64 bytes at `inst_va` in title
+/// memory, as [`REMAP_HLSL`] reads them (bytes 56..64); none if they cannot
+/// be read.
+fn instance_blases(inst_va: u64, n: u32) -> Option<Vec<u64>> {
+    let len = n as usize * 64;
+    let mut bytes = vec![0u8; len];
+    // SAFETY: `bytes` holds `len` bytes; a failing read returns false.
+    if !unsafe { crate::safecopy::copy(bytes.as_mut_ptr(), inst_va as *const u8, len) } {
+        return None;
+    }
+    Some(
+        bytes
+            .chunks_exact(64)
+            .map(|d| u64::from_le_bytes(d[56..64].try_into().unwrap()))
+            .filter(|&va| va != 0)
+            .collect(),
+    )
+}
+
+/// TLAS `tlas_va` is built from `n` instances at `inst_va`: the BLASes they
+/// name are noted as named now (at most every [`NAME_LOOK_MS`] per TLAS).
+fn note_named(tlas_va: u64, inst_va: u64, n: u32) {
+    if inst_va == 0 || n == 0 {
+        return;
+    }
+    let now = now_ms();
+    {
+        let mut looks = NAME_LOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        let looks = looks.get_or_insert_with(HashMap::new);
+        let last = looks.entry(tlas_va).or_insert(0);
+        if now.saturating_sub(*last) < NAME_LOOK_MS {
+            return;
+        }
+        *last = now;
+    }
+    let started = std::time::Instant::now();
+    UNNAMED[3].fetch_add(1, Ordering::Relaxed);
+    let Some(blases) = instance_blases(inst_va, n) else {
+        UNNAMED[4].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let mut again = 0;
+    {
+        let mut evicted = EVICTED_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(evicted) = evicted.as_mut().filter(|e| !e.is_empty()) {
+            for va in &blases {
+                again += u64::from(evicted.remove(va));
+            }
+        }
+    }
+    {
+        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        let named = named.get_or_insert_with(HashMap::new);
+        for va in blases {
+            named.insert(va, now);
+        }
+    }
+    if again > 0 {
+        UNNAMED[2].fetch_add(again, Ordering::Relaxed);
+    }
+    UNNAMED[5].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// The map's BLASes by how long no TLAS named them, each `(count, bytes)`:
+/// under 10 s, 10 to 60 s, 1 to 5 min, longer. With
+/// `VICTORY_HW_RT_EVICT_S`, those unnamed longer go first, from the tap's
+/// map at once and from the ledger before the next tapped call, as freed
+/// title memory does ([`title_memory_freed`]).
+fn unnamed_pass(mgr: &HwRtManager) -> [(u64, u64); 4] {
+    let now = now_ms();
+    let pressed = crate::vram::side().is_some_and(|s| crate::vram::band(s.budget, s.value()) >= 2);
+    if pressed {
+        UNNAMED[6].fetch_add(1, Ordering::Relaxed);
+    }
+    let after = evict_after_ms().filter(|_| pressed);
+    let mut ages = [(0u64, 0u64); 4];
+    let mut gone = Vec::new();
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    let named = named.get_or_insert_with(HashMap::new);
+    let mut map = mgr.registry.write().unwrap_or_else(|e| e.into_inner());
+    // (Forget what is no BLAS of the map any more.)
+    named.retain(|va, _| map.get(va).is_some_and(|e| e.host.kind == AsKind::Blas));
+    for (&va, e) in map.iter() {
+        if e.host.kind != AsKind::Blas {
+            continue;
+        }
+        let bytes = e.host.mem().map_or(0, |m| m.size);
+        let age = now.saturating_sub(*named.entry(va).or_insert(now));
+        let i = match age {
+            0..10_000 => 0,
+            10_000..60_000 => 1,
+            60_000..300_000 => 2,
+            _ => 3,
+        };
+        ages[i].0 += 1;
+        ages[i].1 += bytes;
+        if after.is_some_and(|after| age >= after) {
+            gone.push((va, bytes));
+        }
+    }
+    if !gone.is_empty() {
+        let seq = next_seq();
+        let mut ledger = mgr.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bytes = 0;
+        for &(va, b) in &gone {
+            map.remove(&va);
+            named.remove(&va);
+            ledger.free(seq, va, va + 1);
+            bytes += b;
+        }
+        drop(ledger);
+        let mut evicted = EVICTED_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let evicted = evicted.get_or_insert_with(std::collections::HashSet::new);
+        if evicted.len() > 1 << 20 {
+            evicted.clear();
+        }
+        evicted.extend(gone.iter().map(|g| g.0));
+        UNNAMED[0].fetch_add(gone.len() as u64, Ordering::Relaxed);
+        UNNAMED[1].fetch_add(bytes, Ordering::Relaxed);
+    }
+    ages
+}
+
 /// The title freed or unmapped `[at, at + len)`: the host structures keyed
 /// there go (the title's own went with the memory): from the tap's map at
 /// once, from the ledger between the tapped calls this came between
@@ -6690,6 +7077,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 pub(crate) fn interlude_due() -> bool {
     manager().is_some_and(|mgr| {
         demote_due(now_ms())
+            || defrag_due(now_ms())
             || mgr
                 .compactions
                 .lock()
@@ -6815,6 +7203,9 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
     if demote_due(now) {
         recorded += mgr.demote(&l, &mut tickets, &mut registry, &mut ledger, now);
     }
+    if defrag_due(now) {
+        recorded += mgr.defrag(&l, &tickets, &mut registry, &mut ledger, now);
+    }
     recorded
 }
 
@@ -6838,6 +7229,15 @@ mod tests {
         Copy { seq: u64, va: u64, serial: u64, host: u64, src: u64, src_serial: u64 },
         /// A card point: `va`'s clone `from` compacted into `host` (`serial`).
         Interlude { va: u64, from: u64, serial: u64, host: u64 },
+    }
+
+    #[test]
+    fn defrag_picks_blocks_under_a_quarter_only_with_two_blocks_free() {
+        let b = crate::pool::BLOCK;
+        // Free room of one block and a half: nothing.
+        assert!(defrag_pick(&[Some(b), Some(b / 2), Some(b)]).is_empty());
+        // Three blocks nearly empty, one full, a place let go.
+        assert_eq!(defrag_pick(&[Some(b / 8), Some(b), None, Some(b / 5), Some(b / 2)]), vec![0, 3]);
     }
 
     fn layout() -> Vec<GeomKey> {
