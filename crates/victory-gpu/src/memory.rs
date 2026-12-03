@@ -2068,38 +2068,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn write_cursor_matches_binary_search_across_gaps() {
-        let mut random = 17u64;
-        let mut next = || {
-            random ^= random << 13;
-            random ^= random >> 7;
-            random ^= random << 17;
-            random
-        };
-        for mask in [0, 1, 3, 15] {
-            for _ in 0..128 {
-                let all: Vec<_> = (0..256)
-                    .filter_map(|page| {
-                        if next() & mask == 0 {
-                            Some((page, next() | 1))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                let mut left = all.as_slice();
-                for page in (0..256).filter(|_| next() & mask == 0) {
-                    let expected = all
-                        .binary_search_by_key(&page, |&(at, _)| at)
-                        .map_or(0, |i| all[i].1);
-                    assert_eq!(take_write_stamp(&mut left, page), expected);
-                }
-            }
-        }
-        assert_eq!(take_write_stamp(&mut &[][..], 5), 0);
-    }
-
-    #[test]
     fn fault_lookahead_never_leaves_the_existing_mirror() {
         let limit = u64::from(MEMORY_PAGES) - 1;
         let stretch = STRETCH / PAGE;
@@ -2134,6 +2102,38 @@ mod tests {
                 assert_eq!(entry[1], 0x10000);
             }
         }
+    }
+
+    #[test]
+    fn write_cursor_matches_binary_search_across_gaps() {
+        let mut random = 17u64;
+        let mut next = || {
+            random ^= random << 13;
+            random ^= random >> 7;
+            random ^= random << 17;
+            random
+        };
+        for mask in [0, 1, 3, 15] {
+            for _ in 0..128 {
+                let all: Vec<_> = (0..256)
+                    .filter_map(|page| {
+                        if next() & mask == 0 {
+                            Some((page, next() | 1))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                let mut left = all.as_slice();
+                for page in (0..256).filter(|_| next() & mask == 0) {
+                    let expected = all
+                        .binary_search_by_key(&page, |&(at, _)| at)
+                        .map_or(0, |i| all[i].1);
+                    assert_eq!(take_write_stamp(&mut left, page), expected);
+                }
+            }
+        }
+        assert_eq!(take_write_stamp(&mut &[][..], 5), 0);
     }
 
     #[test]
