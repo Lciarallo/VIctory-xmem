@@ -126,7 +126,7 @@ if (( cap < 2048 )); then
   if [ "$mode" != play ]; then echo "not enough free memory: $avail MiB available"; exit 1; fi
   cap=2048
 fi
-if [ ! -f /proc/self/fd/1 ]; then
+if [ ! -f /proc/self/fd/1 ] && [ "${NO_LOG:-0}" != 1 ]; then
   log=$state/run/$mode-$(date +%Y%m%d-%H%M%S).log
   ln -sfn "$log" "$state/run/last.log"
   exec > >(tee "$log") 2>&1
