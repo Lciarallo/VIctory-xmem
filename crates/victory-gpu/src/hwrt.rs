@@ -3646,6 +3646,29 @@ pub(crate) fn report_line(frames: f64) {
         o(4),
         o(5),
     );
+    let ages = unnamed_pass(mgr);
+    let u = |i: usize| UNNAMED[i].load(Ordering::Relaxed);
+    let mb = |b: u64| b >> 20;
+    tracing::info!(
+        "hardware RT BLASes of the map by the last time a TLAS named them: under 10 s {} ({} MB), 10 to 60 s {} \
+         ({} MB), 1 to 5 min {} ({} MB), longer {} ({} MB); let go for going unnamed (VICTORY_HW_RT_EVICT_S={}): {} \
+         ({} MB), named again after {}; instance looks {} (unreadable {}, {} ms)",
+        ages[0].0,
+        mb(ages[0].1),
+        ages[1].0,
+        mb(ages[1].1),
+        ages[2].0,
+        mb(ages[2].1),
+        ages[3].0,
+        mb(ages[3].1),
+        evict_after_ms().map_or(0, |ms| ms / 1000),
+        u(0),
+        mb(u(1)),
+        u(2),
+        u(3),
+        u(4),
+        u(5) / 1000,
+    );
     // Values, not dispatches: each position of a class and each triangle,
     // every time a build is given it (decoded meshlet indices kept for the
     // next builds are counted when decoded).
@@ -4954,7 +4977,15 @@ impl HwRtManager {
     /// indirect arguments and the list's [`RemapCell`]; none for a TLAS of
     /// no instances), then the TLAS noted as written. It keeps the BLASes
     /// the table names until its next build.
-    fn tlas_step(&self, seq: u64, va: u64, dest: &Arc<HostAs>, remap: Option<(ArgsAt, &RemapCell)>) {
+    fn tlas_step(
+        &self,
+        seq: u64,
+        va: u64,
+        dest: &Arc<HostAs>,
+        remap: Option<(ArgsAt, &RemapCell)>,
+        instances: (u64, u32),
+    ) {
+        note_named(va, instances.0, instances.1);
         let started = std::time::Instant::now();
         let named = {
             let mut ledger = self.ledger.lock().unwrap_or_else(|e| e.into_inner());
@@ -6123,9 +6154,10 @@ impl HwRtManager {
         // Its step: the remap's table from the ledger as it stands at this
         // place in the card's order, then the TLAS noted as written there.
         let va = b.dest_va;
+        let instances = if remapped { (b.instance_descs_va, n) } else { (0, 0) };
         list.defer_host(move || {
             if let Some(mgr) = manager() {
-                mgr.tlas_step(seq, va, &dest_as, remap.as_ref().map(|(args, cell)| (*args, &**cell)));
+                mgr.tlas_step(seq, va, &dest_as, remap.as_ref().map(|(args, cell)| (*args, &**cell)), instances);
             }
         });
         STATS[2].fetch_add(1, Ordering::Relaxed);
@@ -6638,6 +6670,167 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
         }
     }
     Some((mgr.empty_tlas.gpu_va, mgr.empty_tlas.kept.own().clone()))
+}
+
+// ---------------------------------------------------------------------------
+// BLASes no TLAS names any more
+// ---------------------------------------------------------------------------
+//
+// A host BLAS goes only when the title frees its memory or builds over it.
+// In a long drive through a dense city 16,722 stayed alive (4.8 GB of the
+// card, from 0.4 GB twenty minutes before), the card went past its budget,
+// the texture copies were let go to make room and the frame rate fell to
+// 3-9 fps. What the title's TLASes name is read here (the instances' BLAS
+// addresses, as the remap reads them), so the report says how long the map's
+// BLASes have gone unnamed, and `VICTORY_HW_RT_EVICT_S` lets go of those
+// unnamed for that many seconds, as if their memory was freed.
+
+/// Each console BLAS address seen in a TLAS's instances, or first looked at
+/// by [`unnamed_pass`], with the ms ([`now_ms`]) of that time.
+static NAMED: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+/// The ms of the last look at the instances of each TLAS address.
+static NAME_LOOKS: Mutex<Option<HashMap<u64, u64>>> = Mutex::new(None);
+
+/// Addresses let go by [`unnamed_pass`], to count those named again.
+static EVICTED_AT: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(None);
+
+/// 0 BLASes let go for going unnamed, 1 their host bytes, 2 of them named
+/// again by a TLAS later (an instance the remap leaves out until the title
+/// builds that BLAS again), 3 looks at a TLAS's instances, 4 looks that
+/// could not read them, 5 microseconds spent looking.
+static UNNAMED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// A TLAS's instances are looked at no more often than this.
+const NAME_LOOK_MS: u64 = 250;
+
+/// `VICTORY_HW_RT_EVICT_S=<s>` (off by default, 0 or unset): a BLAS no TLAS
+/// named for this many seconds goes as if its memory was freed. At least 10.
+fn evict_after_ms() -> Option<u64> {
+    static AFTER: OnceLock<Option<u64>> = OnceLock::new();
+    *AFTER.get_or_init(|| {
+        let s = std::env::var("VICTORY_HW_RT_EVICT_S").ok()?.trim().parse::<u64>().ok()?;
+        (s > 0).then(|| s.max(10) * 1000)
+    })
+}
+
+/// The BLAS addresses of `n` instances of 64 bytes at `inst_va` in title
+/// memory, as [`REMAP_HLSL`] reads them (bytes 56..64); none if they cannot
+/// be read.
+fn instance_blases(inst_va: u64, n: u32) -> Option<Vec<u64>> {
+    let len = n as usize * 64;
+    let mut bytes = vec![0u8; len];
+    // SAFETY: `bytes` holds `len` bytes; a failing read returns false.
+    if !unsafe { crate::safecopy::copy(bytes.as_mut_ptr(), inst_va as *const u8, len) } {
+        return None;
+    }
+    Some(
+        bytes
+            .chunks_exact(64)
+            .map(|d| u64::from_le_bytes(d[56..64].try_into().unwrap()))
+            .filter(|&va| va != 0)
+            .collect(),
+    )
+}
+
+/// TLAS `tlas_va` is built from `n` instances at `inst_va`: the BLASes they
+/// name are noted as named now (at most every [`NAME_LOOK_MS`] per TLAS).
+fn note_named(tlas_va: u64, inst_va: u64, n: u32) {
+    if inst_va == 0 || n == 0 {
+        return;
+    }
+    let now = now_ms();
+    {
+        let mut looks = NAME_LOOKS.lock().unwrap_or_else(|e| e.into_inner());
+        let looks = looks.get_or_insert_with(HashMap::new);
+        let last = looks.entry(tlas_va).or_insert(0);
+        if now.saturating_sub(*last) < NAME_LOOK_MS {
+            return;
+        }
+        *last = now;
+    }
+    let started = std::time::Instant::now();
+    UNNAMED[3].fetch_add(1, Ordering::Relaxed);
+    let Some(blases) = instance_blases(inst_va, n) else {
+        UNNAMED[4].fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let mut again = 0;
+    {
+        let mut evicted = EVICTED_AT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(evicted) = evicted.as_mut().filter(|e| !e.is_empty()) {
+            for va in &blases {
+                again += u64::from(evicted.remove(va));
+            }
+        }
+    }
+    {
+        let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+        let named = named.get_or_insert_with(HashMap::new);
+        for va in blases {
+            named.insert(va, now);
+        }
+    }
+    if again > 0 {
+        UNNAMED[2].fetch_add(again, Ordering::Relaxed);
+    }
+    UNNAMED[5].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+}
+
+/// The map's BLASes by how long no TLAS named them, each `(count, bytes)`:
+/// under 10 s, 10 to 60 s, 1 to 5 min, longer. With
+/// `VICTORY_HW_RT_EVICT_S`, those unnamed longer go first, from the tap's
+/// map at once and from the ledger before the next tapped call, as freed
+/// title memory does ([`title_memory_freed`]).
+fn unnamed_pass(mgr: &HwRtManager) -> [(u64, u64); 4] {
+    let now = now_ms();
+    let after = evict_after_ms();
+    let mut ages = [(0u64, 0u64); 4];
+    let mut gone = Vec::new();
+    let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
+    let named = named.get_or_insert_with(HashMap::new);
+    let mut map = mgr.registry.write().unwrap_or_else(|e| e.into_inner());
+    // (Forget what is no BLAS of the map any more.)
+    named.retain(|va, _| map.get(va).is_some_and(|e| e.host.kind == AsKind::Blas));
+    for (&va, e) in map.iter() {
+        if e.host.kind != AsKind::Blas {
+            continue;
+        }
+        let bytes = e.host.mem().map_or(0, |m| m.size);
+        let age = now.saturating_sub(*named.entry(va).or_insert(now));
+        let i = match age {
+            0..10_000 => 0,
+            10_000..60_000 => 1,
+            60_000..300_000 => 2,
+            _ => 3,
+        };
+        ages[i].0 += 1;
+        ages[i].1 += bytes;
+        if after.is_some_and(|after| age >= after) {
+            gone.push((va, bytes));
+        }
+    }
+    if !gone.is_empty() {
+        let seq = next_seq();
+        let mut ledger = mgr.ledger.lock().unwrap_or_else(|e| e.into_inner());
+        let mut bytes = 0;
+        for &(va, b) in &gone {
+            map.remove(&va);
+            named.remove(&va);
+            ledger.free(seq, va, va + 1);
+            bytes += b;
+        }
+        drop(ledger);
+        let mut evicted = EVICTED_AT.lock().unwrap_or_else(|e| e.into_inner());
+        let evicted = evicted.get_or_insert_with(std::collections::HashSet::new);
+        if evicted.len() > 1 << 20 {
+            evicted.clear();
+        }
+        evicted.extend(gone.iter().map(|g| g.0));
+        UNNAMED[0].fetch_add(gone.len() as u64, Ordering::Relaxed);
+        UNNAMED[1].fetch_add(bytes, Ordering::Relaxed);
+    }
+    ages
 }
 
 /// The title freed or unmapped `[at, at + len)`: the host structures keyed
