@@ -3387,6 +3387,20 @@ pub(crate) fn report_line(frames: f64) {
              soon go: {short}; of the other bottom-level ones: {long}",
             if arena_on() { "on" } else { "off" },
         );
+        let d = |i: usize| DEFRAG[i].load(Ordering::Relaxed);
+        tracing::info!(
+            "hardware RT structures moved out of blocks nearly empty (VICTORY_HW_RT_DEFRAG, {}): blocks being \
+             emptied {}; card points that moved some {}, moved {} ({} MB), left where they were {}, not moved for \
+             want of room elsewhere {}; {} ms",
+            if defrag_on() { "on" } else { "off" },
+            d(6),
+            d(0),
+            d(1),
+            d(2) >> 20,
+            d(3),
+            d(4),
+            d(5) / 1000,
+        );
         // (Here too, for when no list gives a piece back any more.)
         let (spare, sizes, low, gone, idle) = {
             let mut leases = mgr.leases.lock().unwrap_or_else(|e| e.into_inner());
@@ -4796,6 +4810,103 @@ impl HwRtManager {
         DEMOTE[11].fetch_max(us, Ordering::Relaxed);
         DEMOTE[12].fetch_max(done, Ordering::Relaxed);
         done as usize
+    }
+
+    /// At a card point: the structures that stay, in the blocks being
+    /// emptied ([`defrag_pick`]), cloned into pieces of other blocks
+    /// recorded into `l` ([`DEFRAG_BYTES`] at most), each put in its place
+    /// in the ledger (the old one its alias) and in the tap's map; the old
+    /// ones go past this submission. How many were recorded.
+    fn defrag(
+        &self,
+        l: &ID3D12GraphicsCommandList4,
+        tickets: &HashMap<u64, Arc<Ticket>>,
+        registry: &mut HashMap<u64, TapEntry>,
+        ledger: &mut Ledger<Arc<HostAs>>,
+        now: u64,
+    ) -> usize {
+        let started = std::time::Instant::now();
+        DEFRAG_SCANNED.store(now, Ordering::Relaxed);
+        let set = crate::pool::Lived::Long;
+        let emptied = defrag_pick(&crate::pool::structure_blocks_out(set));
+        crate::pool::drain_structures(set, &emptied);
+        DEFRAG[6].store(emptied.len() as u64, Ordering::Relaxed);
+        if emptied.is_empty() {
+            return 0;
+        }
+        DEFRAG[0].fetch_add(1, Ordering::Relaxed);
+        let in_emptied = |host: &HostAs| {
+            host.mem()
+                .and_then(|m| m.kept.piece.as_ref())
+                .is_some_and(|p| p.lived() == set && emptied.contains(&p.block()))
+        };
+        let found: Vec<u64> = registry
+            .iter()
+            .filter(|(_, e)| e.host.kind == AsKind::Blas && in_emptied(&e.host))
+            .map(|(&va, _)| va)
+            .collect();
+        let (mut moved, mut bytes, mut left, mut no_room) = (0u64, 0u64, 0u64, 0u64);
+        for va in found {
+            if bytes >= DEFRAG_BYTES {
+                break;
+            }
+            let Some(e) = registry.get(&va) else { continue };
+            let old = e.host.clone();
+            let placed = ledger
+                .map
+                .get(&va)
+                .filter(|p| p.blas && p.serial == old.serial && p.seq == e.last_seq && p.flags & FLAG_ALLOW_UPDATE == 0)
+                .cloned();
+            let (Some(p), false) = (placed, tickets.contains_key(&va)) else {
+                left += 1;
+                continue;
+            };
+            let Some((from_va, size)) = old.mem().map(|m| (m.gpu_va, m.size)) else { continue };
+            let Ok(new) = moved_blas(&self.device, &old, size) else {
+                no_room += 1;
+                break;
+            };
+            let Some((to_va, outside)) = new.mem().map(|m| (m.gpu_va, !in_emptied(&new) && m.kept.piece.is_some()))
+            else {
+                continue;
+            };
+            if !outside {
+                // (Nothing names it: it goes now.)
+                no_room += 1;
+                break;
+            }
+            // SAFETY: an open list, the first of the submission; the old
+            // structure, as the ledger has it here, is retired past it, the
+            // new one is named by the ledger from here; the sizes match.
+            unsafe {
+                l.ResourceBarrier(&[uav_barrier()]);
+                l.CopyRaytracingAccelerationStructure(
+                    to_va,
+                    from_va,
+                    D3D12_RAYTRACING_ACCELERATION_STRUCTURE_COPY_MODE_CLONE,
+                );
+                l.ResourceBarrier(&[uav_barrier()]);
+            }
+            let event = Event::Compacted { va, from: old.serial, placed: Placed { serial: new.serial, host: new.clone(), ..p } };
+            if !ledger.event(&event) {
+                // (Decided against this map under its lock: never.)
+                say_wrong_source(ledger, &event);
+                retire(new);
+                continue;
+            }
+            if let Some(e) = registry.get_mut(&va) {
+                e.host = new;
+            }
+            retire(old);
+            moved += 1;
+            bytes += size;
+        }
+        DEFRAG[1].fetch_add(moved, Ordering::Relaxed);
+        DEFRAG[2].fetch_add(bytes, Ordering::Relaxed);
+        DEFRAG[3].fetch_add(left, Ordering::Relaxed);
+        DEFRAG[4].fetch_add(no_room, Ordering::Relaxed);
+        DEFRAG[5].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        moved as usize
     }
 
     /// The updatable structure at `va` built again in full from its kept
@@ -6674,6 +6785,81 @@ pub(crate) fn tlas_for_descriptor(console_tlas_va: u64) -> Option<(u64, ID3D12Re
 }
 
 // ---------------------------------------------------------------------------
+// Moving structures out of blocks nearly empty
+// ---------------------------------------------------------------------------
+//
+// Bottom-level structures are cut from blocks of 64 MB (`crate::pool::
+// structure`), and a block goes back to the card only once every structure
+// in it has gone. With BLASes let go for going unnamed, 28 blocks (1.8 GB of
+// the card) held 0.3 GB of structures at the end of a city drive: a few
+// structures left in each kept them all. `VICTORY_HW_RT_DEFRAG=1` moves the
+// structures that stay (not updatable) out of the blocks less than a quarter
+// full, at card points ([`interlude`]): each is cloned into a piece of
+// another block and put in its place in the ledger and the tap's map, as a
+// compaction's is; the old one goes past the submission, and the block with
+// it once it is empty.
+
+/// `VICTORY_HW_RT_DEFRAG=1` (off by default).
+fn defrag_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_HW_RT_DEFRAG").is_some_and(|v| v == "1"))
+}
+
+/// A look at the blocks no more often than this.
+const DEFRAG_SCAN_MS: u64 = 500;
+/// The most bytes of structures moved at one card point.
+const DEFRAG_BYTES: u64 = 32 << 20;
+static DEFRAG_SCANNED: AtomicU64 = AtomicU64::new(0);
+
+/// 0 card points that found blocks to empty, 1 structures moved, 2 their
+/// bytes, 3 left where they were (a write tapped and not on the card yet,
+/// updatable, or a compaction waiting), 4 not moved for want of a piece
+/// outside the blocks being emptied, 5 microseconds spent, 6 blocks being
+/// emptied at the last look.
+static DEFRAG: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
+
+fn defrag_due(now: u64) -> bool {
+    defrag_on() && arena_on() && now.saturating_sub(DEFRAG_SCANNED.load(Ordering::Relaxed)) >= DEFRAG_SCAN_MS
+}
+
+/// The blocks of structures that live long to be emptied: those under a
+/// quarter full, when the free room in all of them comes to two blocks or
+/// more (`outs`: each block's bytes out, as [`crate::pool::structure_blocks_out`]).
+fn defrag_pick(outs: &[Option<u64>]) -> Vec<usize> {
+    let block = crate::pool::BLOCK;
+    let free: u64 = outs.iter().flatten().map(|&o| block.saturating_sub(o)).sum();
+    if free < 2 * block {
+        return Vec::new();
+    }
+    outs.iter().enumerate().filter_map(|(i, o)| o.filter(|&o| o < block / 4).map(|_| i)).collect()
+}
+
+/// A BLAS like `old` (its content, origin and what was built in it) with a
+/// buffer of `size` bytes of its own made now: where `old` is moved to.
+fn moved_blas(device: &ID3D12Device, old: &HostAs, size: u64) -> windows::core::Result<Arc<HostAs>> {
+    let origin = old.origin();
+    let mem = host_mem(device, size, origin)?;
+    let new = Arc::new(HostAs {
+        kind: AsKind::Blas,
+        origin: AtomicU8::new(origin as u8),
+        serial: next_serial(),
+        content: old.content,
+        writes: Mutex::new(Writes::default()),
+        mem: OnceLock::from(mem),
+        refs: Mutex::new(None),
+        built: Mutex::new(old.built.lock().unwrap_or_else(|e| e.into_inner()).clone()),
+        updated: AtomicU64::new(0),
+        updates: AtomicU64::new(0),
+        read: AtomicU64::new(old.read.load(Ordering::Relaxed)),
+        demotions: AtomicU64::new(0),
+        asleep: AtomicBool::new(false),
+        uncaptured: AtomicU8::new(old.uncaptured.load(Ordering::Relaxed)),
+    });
+    new.carry(old);
+    Ok(new)
+}
+
+// ---------------------------------------------------------------------------
 // BLASes no TLAS names any more
 // ---------------------------------------------------------------------------
 //
@@ -6891,6 +7077,7 @@ pub(crate) fn title_memory_freed(at: usize, len: usize) {
 pub(crate) fn interlude_due() -> bool {
     manager().is_some_and(|mgr| {
         demote_due(now_ms())
+            || defrag_due(now_ms())
             || mgr
                 .compactions
                 .lock()
@@ -7016,6 +7203,9 @@ pub(crate) fn interlude(list: &ID3D12GraphicsCommandList) -> usize {
     if demote_due(now) {
         recorded += mgr.demote(&l, &mut tickets, &mut registry, &mut ledger, now);
     }
+    if defrag_due(now) {
+        recorded += mgr.defrag(&l, &tickets, &mut registry, &mut ledger, now);
+    }
     recorded
 }
 
@@ -7039,6 +7229,15 @@ mod tests {
         Copy { seq: u64, va: u64, serial: u64, host: u64, src: u64, src_serial: u64 },
         /// A card point: `va`'s clone `from` compacted into `host` (`serial`).
         Interlude { va: u64, from: u64, serial: u64, host: u64 },
+    }
+
+    #[test]
+    fn defrag_picks_blocks_under_a_quarter_only_with_two_blocks_free() {
+        let b = crate::pool::BLOCK;
+        // Free room of one block and a half: nothing.
+        assert!(defrag_pick(&[Some(b), Some(b / 2), Some(b)]).is_empty());
+        // Three blocks nearly empty, one full, a place let go.
+        assert_eq!(defrag_pick(&[Some(b / 8), Some(b), None, Some(b / 5), Some(b / 2)]), vec![0, 3]);
     }
 
     fn layout() -> Vec<GeomKey> {

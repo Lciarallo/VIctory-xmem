@@ -760,6 +760,34 @@ impl StructurePiece {
     pub(crate) fn bytes(&self) -> u64 {
         self.0.len
     }
+
+    /// The block it is cut from, among those of its [`Lived`].
+    pub(crate) fn block(&self) -> usize {
+        self.0.block
+    }
+
+    pub(crate) fn lived(&self) -> Lived {
+        self.1
+    }
+}
+
+/// The bytes out of each block of structures of `lived` (`None`: no block
+/// at that place), for `crate::hwrt`'s moving of structures out of blocks
+/// nearly empty.
+pub(crate) fn structure_blocks_out(lived: Lived) -> Vec<Option<u64>> {
+    lock(&STRUCTURES[lived as usize]).blocks.iter().map(|b| b.as_ref().map(|b| b.out)).collect()
+}
+
+/// Blocks `only` of structures of `lived` are draining, no other: a new
+/// piece is cut from them only when no other block has room, so the
+/// structures moved out of them leave them empty, and given back.
+pub(crate) fn drain_structures(lived: Lived, only: &[usize]) {
+    let mut pool = lock(&STRUCTURES[lived as usize]);
+    for (i, block) in pool.blocks.iter_mut().enumerate() {
+        if let Some(b) = block {
+            b.draining = only.contains(&i);
+        }
+    }
 }
 
 impl Drop for StructurePiece {
