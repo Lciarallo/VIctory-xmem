@@ -5,8 +5,8 @@
 # "# choices: a|b|c" lists the values the menu cycles through (default 0|1);
 # the value after "=" is what applies when nothing sets it, shown by the menu
 # (it is not applied from here; empty: unset).
-# Your own values go in run.conf (or on the command line); the menu's go in
-# local/menu.conf.
+# Your values go in run.conf, which the menu shows and edits (or on the command
+# line, for one run).
 
 # Performance panel (F3 hides it, Shift+F3 steps through the modes; changes
 # here apply at once). full: everything; compact: graph and a summary line;
@@ -23,13 +23,30 @@ VICTORY_LOG=info
 # PC-style keyboard and mouse controls (see Controls in the README).
 VICTORY_KBM_PC=
 
+# A DualSense on USB: the PS5 build's light bar, adaptive triggers and haptics
+# (see Controls in the README).
+VICTORY_DUALSENSE=
+
+# A DualShock 4 on USB or Bluetooth: light bar colours only.
+VICTORY_DUALSHOCK=
+
+# Sony pad rumble strength, 0.5 to 8.
+VICTORY_RUMBLE_GAIN=2
+
+# 0: leave a Sony pad's rumble motors alone.
+VICTORY_DUALSENSE_RUMBLE=
+
+# DualSense haptics gain in dB.
+# choices: 0|4|8|12|14
+VICTORY_HAPTICS_GAIN_DB=8
+
 # Frame interval in ms: 33.333 is 30 fps, 16.667 is 60, 0 is no wait.
 # Unset follows the title.
 # choices: 0|16.667|20|33.333|50|100
 VICTORY_FRAME_INTERVAL_MS=
 
 # Settings preset: potato, low, medium, high or ultra. Rows below override it;
-# changing the preset resets the preset's rows. See run.<preset>.conf.
+# changing the preset resets the preset's rows. See presets/<preset>.conf.
 # choices: potato|low|medium|high|ultra
 VICTORY_PRESET=
 
@@ -189,6 +206,14 @@ VICTORY_SKIP_INTRO=
 
 # 0: open the game without preparing pipelines first (made at first use).
 VICTORY_WARM=
+
+# Processes that prepare the pipelines, 1 to 64. Unset: two thirds of the
+# logical processors, at most 16, as many as the memory takes.
+VICTORY_WARM_JOBS=
+
+# 1: sync each prepared pipeline's file to the disk as it is written (slower;
+# a file a power cut leaves short fails its hash and is made again anyway).
+VICTORY_WARM_SYNC=
 
 # Share GPU-written mips with compatible placed views.
 VICTORY_PLACED_COPIED=
