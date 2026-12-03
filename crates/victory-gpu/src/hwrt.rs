@@ -3652,7 +3652,7 @@ pub(crate) fn report_line(frames: f64) {
     tracing::info!(
         "hardware RT BLASes of the map by the last time a TLAS named them: under 10 s {} ({} MB), 10 to 60 s {} \
          ({} MB), 1 to 5 min {} ({} MB), longer {} ({} MB); let go for going unnamed (VICTORY_HW_RT_EVICT_S={}): {} \
-         ({} MB), named again after {}; instance looks {} (unreadable {}, {} ms)",
+         ({} MB), named again after {}, passes short of room {}; instance looks {} (unreadable {}, {} ms)",
         ages[0].0,
         mb(ages[0].1),
         ages[1].0,
@@ -3665,6 +3665,7 @@ pub(crate) fn report_line(frames: f64) {
         u(0),
         mb(u(1)),
         u(2),
+        u(6),
         u(3),
         u(4),
         u(5) / 1000,
@@ -6698,14 +6699,17 @@ static EVICTED_AT: Mutex<Option<std::collections::HashSet<u64>>> = Mutex::new(No
 /// 0 BLASes let go for going unnamed, 1 their host bytes, 2 of them named
 /// again by a TLAS later (an instance the remap leaves out until the title
 /// builds that BLAS again), 3 looks at a TLAS's instances, 4 looks that
-/// could not read them, 5 microseconds spent looking.
-static UNNAMED: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+/// could not read them, 5 microseconds spent looking, 6 report passes that
+/// found the card short of room.
+static UNNAMED: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
 /// A TLAS's instances are looked at no more often than this.
-const NAME_LOOK_MS: u64 = 250;
+const NAME_LOOK_MS: u64 = 1000;
 
-/// `VICTORY_HW_RT_EVICT_S=<s>` (off by default, 0 or unset): a BLAS no TLAS
-/// named for this many seconds goes as if its memory was freed. At least 10.
+/// `VICTORY_HW_RT_EVICT_S=<s>` (off by default, 0 or unset): while the card
+/// is short of room (the texture side's band 2 or 3, where it lets idle
+/// texture copies go within 2 s), a BLAS no TLAS named for this many seconds
+/// goes as if its memory was freed. At least 10.
 fn evict_after_ms() -> Option<u64> {
     static AFTER: OnceLock<Option<u64>> = OnceLock::new();
     *AFTER.get_or_init(|| {
@@ -6784,7 +6788,11 @@ fn note_named(tlas_va: u64, inst_va: u64, n: u32) {
 /// title memory does ([`title_memory_freed`]).
 fn unnamed_pass(mgr: &HwRtManager) -> [(u64, u64); 4] {
     let now = now_ms();
-    let after = evict_after_ms();
+    let pressed = crate::vram::side().is_some_and(|s| crate::vram::band(s.budget, s.value()) >= 2);
+    if pressed {
+        UNNAMED[6].fetch_add(1, Ordering::Relaxed);
+    }
+    let after = evict_after_ms().filter(|_| pressed);
     let mut ages = [(0u64, 0u64); 4];
     let mut gone = Vec::new();
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
