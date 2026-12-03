@@ -7568,13 +7568,16 @@ impl Meter {
                         .map(|c| c.load(Ordering::Relaxed));
                 let [same, parts, tails] =
                     [0, 1, 2].map(|i| crate::draw::HEAP_TEXTURES_PARTLY[i].load(Ordering::Relaxed));
+                let [held, held_away] =
+                    [0, 1].map(|i| crate::descriptor::host::QUEUE_HELD[i].load(Ordering::Relaxed));
                 tracing::info!(
                     full_upload_rechecks = rechecks,
                     max_overdue_frames = overdue,
                     peak_overdue_frames =
                         crate::draw::HEAP_TEXTURES_OVERDUE_PEAK.swap(0, Ordering::Relaxed),
                     "textures picked by index, the queue: {queued} slots, {due} of them due (the oldest written {oldest} frames ago), \
-                         {away} waiting for their memory, {partly} uploaded in part; since the start: {} slots found uploaded already by \
+                         {away} waiting for their memory, {held} held back for want of room on the card ({held_away} of them among \
+                         those waiting for their memory), {partly} uploaded in part; since the start: {} slots found uploaded already by \
                          the draws that read them through tables, {} writes of tables' slots (due some frames later), {} slots taken out \
                          as read through a table, {parts} uploads of textures not all mapped ({tails} of them without their first page), \
                          {same} looks that found no more mapped; {} slots made stale by a newer view of other memory there, \
@@ -7696,6 +7699,28 @@ impl Meter {
                 card[0] as f64 / frames / 1e6,
                 card[1] as f64 / frames,
             );
+            tracing::info!("{}", send::report());
+            tracing::info!("{}", crate::pool::texture_blocks_report());
+            {
+                // Alive is known only of the upload buffers whose holders
+                // count them; the others are counted when made alone.
+                let made = MADE.each_ref().map(|m| m.load(Ordering::Relaxed));
+                tracing::info!(
+                    "host buffers by who makes them, since the start: {} upload buffers made ({} MB), of them alive now \
+                         {} MB of list scratch, {} MB of the lists' other uploads, {} MB of what submissions send up \
+                         (the rest is not counted alive); {} shared buffers made ({} MB) and {} card buffers made ({} MB), \
+                         neither counted alive",
+                    made[0],
+                    made[1] >> 20,
+                    ALIVE[2].load(Ordering::Relaxed) >> 20,
+                    ALIVE[7].load(Ordering::Relaxed) >> 20,
+                    send::alive_bytes() >> 20,
+                    made[2],
+                    made[3] >> 20,
+                    made[4],
+                    made[5] >> 20,
+                );
+            }
             tracing::info!(
                 target: "stats",
                 fps = crate::two(fps),
