@@ -5552,10 +5552,13 @@ fn keep_shown() -> u8 {
 /// Whether a slot written with a view of a texture of kin `kin` to the one
 /// it shows goes on showing that one ([`keep_shown`]).
 fn keeps(kin: Kin) -> bool {
-    keeps_with(kin, keep_shown(), crate::resource::room_lately())
+    // Main a863a79: a waiting slot keeps what it shows whatever the room;
+    // the switch still picks how far (VICTORY_KEEP_SHOWN).
+    kin.kept(keep_shown())
 }
 
 /// [`keeps`] by the setting and whether the card had room lately.
+#[allow(dead_code)]
 fn keeps_with(kin: Kin, keep: u8, room: bool) -> bool {
     kin.kept(keep) && (room || keep >= 2 && matches!(kin, Kin::Moved | Kin::Sized))
 }
