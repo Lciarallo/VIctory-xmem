@@ -680,6 +680,7 @@ type Shape = (bool, [u32; 14], [u32; 14]);
 
 /// Views named whole in their records since the start: constant buffer
 /// views, views of placed memory (for the memory line).
+#[cfg(feature = "diagnostics")]
 static NAMED_WHOLE: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -839,7 +840,6 @@ impl Views {
 /// The two words that name `view` in a record: the view itself where its
 /// kind allows ([`Views`]), else its table entry.
 fn words_for(view: View) -> [u32; 2] {
-    use std::sync::atomic::Ordering::Relaxed;
     match &view {
         View::Constant(address, size) => {
             #[cfg(windows)]
@@ -851,7 +851,8 @@ fn words_for(view: View) -> [u32; 2] {
             #[cfg(windows)]
             crate::um::cpu_pointer(*address, u64::from(*size), "inline constant descriptor");
             if let Some(words) = constant_words(*address, *size) {
-                NAMED_WHOLE[0].fetch_add(1, Relaxed);
+                #[cfg(feature = "diagnostics")]
+                NAMED_WHOLE[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return words;
             }
         }
@@ -871,15 +872,20 @@ fn words_for(view: View) -> [u32; 2] {
             }
             if address >> PLACED_ADDRESS_BITS == 0 {
                 // Nearly every placed view has a shape seen before.
-                let known =
-                    shape_seen(&shape).or_else(|| views_read().shape_index.get(&shape).copied());
-                let number = known.or_else(|| views_write().shape(shape));
-                if let Some(number) = number {
-                    shape_see(&shape, number);
-                }
-                let shape = number;
+                let shape = match shape_seen(&shape) {
+                    Some(number) => Some(number),
+                    None => {
+                        let known = views_read().shape_index.get(&shape).copied();
+                        let number = known.or_else(|| views_write().shape(shape));
+                        if let Some(number) = number {
+                            shape_see(&shape, number);
+                        }
+                        number
+                    }
+                };
                 if let Some(shape) = shape {
-                    NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                    #[cfg(feature = "diagnostics")]
+                    NAMED_WHOLE[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return placed_words(shape, address);
                 }
             }
