@@ -4332,12 +4332,14 @@ impl Host {
             return;
         };
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
-        let most = {
+        let (most, wake_helper) = {
             let mut line = line();
             let Line {
                 line: items,
                 written,
                 lists: flying,
+                landed,
+                poke,
                 ..
             } = &mut *line;
             join_ranges(written, sent.texture_back_ranges.iter().copied());
@@ -4355,21 +4357,26 @@ impl Host {
                     .into_iter()
                     .map(|(at, what, bytes)| Late::Write(at, what, bytes)),
             );
-            *flying >= late_most()
+            let wake_helper = landed.len() > BURY_LAG as usize;
+            if wake_helper {
+                *poke = true;
+            }
+            (*flying >= late_most(), wake_helper)
         };
         LATE_SENT[0].fetch_add(1, Ordering::Relaxed);
         RELAY_MOVED.notify_one();
+        if wake_helper {
+            LINE_MOVED.notify_one();
+        }
         if sizes {
             self.settle(WHY_READ);
         } else if most {
             // Until there are fewer, not until there are none.
             relay_wait(WHY_MOST, |line| line.lists < late_most());
-        } else {
+        } else if !wake_helper {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
     }
 
     /// Sends `list`, a closed list of ours (the present's copy), as a
