@@ -196,12 +196,12 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if crate::resource::castable_alias_on() && crate::resource::ensure_castable_alias(placed) {
         return true;
     }
-    // (All of its levels: the copy is level by level.)
-    crate::resource::want_level(placed, 0);
-    let (Some(to), Some(from)) = (
-        crate::resource::host_resource(placed),
-        crate::resource::host_resource(source),
-    ) else {
+    // (All of its levels: mark as GPU copy target so POOL_MOVE/eviction never detaches it.)
+    let Some(to_copy) = crate::resource::copy_target(placed) else {
+        return false;
+    };
+    let to = &to_copy.texture;
+    let Some(from) = crate::resource::host_resource(source) else {
         return false;
     };
     let Some(host) = host() else { return false };
@@ -340,6 +340,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
         restore(list, source, before);
+        list.note_gpu_written(placed, None);
         return true;
     };
     let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
@@ -375,6 +376,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     }
     list.keep(buffer);
     restore(list, source, before);
+    list.note_gpu_written(placed, None);
     true
 }
 

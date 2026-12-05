@@ -4389,22 +4389,31 @@ impl State {
             }
             let texture = phase(&mut measure, 3, || crate::resource::host_resource(resource));
             let title_fills = texture.is_some_and(crate::texture::title_written);
-            if !title_fills {
+            let is_alias = title_fills && crate::resource::alias_of(resource).is_some();
+            // A texture that has a staging buffer now is one draws read
+            // through a table: they upload it, and check it at every
+            // submission that samples it.
+            let tabled = !is_alias && crate::texture::is_staged(resource);
+            let plan = plan_bindless_slot(
+                title_fills,
+                is_alias,
+                tabled,
+                late,
+                texture.is_some_and(crate::pool::fresh),
+            );
+            if matches!(plan, BindlessSlotAction::DoneImmediate) {
                 at_once();
                 // a render target, a depth or unordered access texture: the host's own
                 host.texture_slot_done(index, write, None);
                 continue;
             }
-            // A texture that has a staging buffer now is one draws read
-            // through a table: they upload it, and check it at every
-            // submission that samples it.
-            let tabled = crate::texture::is_staged(resource);
             // The host copy holds these very bytes: nothing to upload.
             let first = match (&placed, &view) {
                 (Some(_), Some(View::Placed(_, _, desc))) => crate::resource::first_mip(desc),
                 _ => 0,
             };
             if skip_blank_upload()
+                && matches!(plan, BindlessSlotAction::CheckCpuUpload { .. })
                 && !tabled
                 && !crate::texture::host_wrote(resource as usize)
                 && let Some((addr, width, height, mips, format)) =
@@ -4451,12 +4460,13 @@ impl State {
             if baking && skip_blank_upload() && let Some(handle) = heap.handle(index) {
                 let _ = host.mirror(index, handle, true);
             }
-            let (same, print) = if tabled {
-                (false, None)
-            } else {
-                phase(&mut measure, 4, || {
-                    crate::texture::compare_source(resource, first)
-                })
+            let (same, print) = match plan {
+                BindlessSlotAction::CheckCpuUpload { .. } if !tabled => {
+                    phase(&mut measure, 4, || {
+                        crate::texture::compare_source(resource, first)
+                    })
+                }
+                _ => (false, None),
             };
             if same {
                 if changed.is_some() {
@@ -4536,7 +4546,8 @@ impl State {
             }
             // The first upload of a texture no list has used: on a queue of
             // its own, and the slot shows it as soon as that has run.
-            let ahead = if late && !tabled && texture.is_some_and(crate::pool::fresh) {
+            let ahead = if matches!(plan, BindlessSlotAction::CheckCpuUpload { allow_ahead: true })
+            {
                 phase(&mut measure, 5, || {
                     crate::texture::ahead::take(
                         resource,
@@ -6893,9 +6904,65 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BindlessSlotAction {
+    DoneImmediate,
+    RefreshAliasViaReadable,
+    CheckCpuUpload { allow_ahead: bool },
+}
+
+/// Decides how the bindless texture slot refresh handles a slot:
+/// - Non-CPU-filled textures (render targets, depth, UAVs) finish immediately.
+/// - Placed aliases of GPU targets/UAVs must run `readable()` (to schedule
+///   `texture::alias()` and shader-resource transitions) while skipping CPU
+///   `compare_source` and async `ahead` upload shortcuts.
+/// - Ordinary CPU-filled textures use `compare_source` and optional `ahead`.
+fn plan_bindless_slot(
+    title_fills: bool,
+    is_alias: bool,
+    tabled: bool,
+    late: bool,
+    fresh: bool,
+) -> BindlessSlotAction {
+    if !title_fills {
+        return BindlessSlotAction::DoneImmediate;
+    }
+    if is_alias {
+        return BindlessSlotAction::RefreshAliasViaReadable;
+    }
+    BindlessSlotAction::CheckCpuUpload {
+        allow_ahead: late && !tabled && fresh,
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{BindlessSlotAction, plan_bindless_slot, staging_budget_per_frame};
+
+    #[test]
+    fn bindless_alias_routes_through_readable_and_skips_cpu_upload() {
+        // Non-title-filled host targets finish immediately.
+        assert_eq!(
+            plan_bindless_slot(false, false, false, true, true),
+            BindlessSlotAction::DoneImmediate
+        );
+        // Placed alias of a GPU target/UAV must route through readable(), not
+        // DoneImmediate (which would publish an uncopied allocation) and not
+        // CPU compare_source/ahead uploads.
+        assert_eq!(
+            plan_bindless_slot(true, true, false, true, true),
+            BindlessSlotAction::RefreshAliasViaReadable
+        );
+        // Regular CPU-filled texture checks CPU bytes and allows ahead when fresh+late.
+        assert_eq!(
+            plan_bindless_slot(true, false, false, true, true),
+            BindlessSlotAction::CheckCpuUpload { allow_ahead: true }
+        );
+        assert_eq!(
+            plan_bindless_slot(true, false, true, true, true),
+            BindlessSlotAction::CheckCpuUpload { allow_ahead: false }
+        );
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {
