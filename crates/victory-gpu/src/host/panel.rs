@@ -2518,6 +2518,15 @@ mod tests {
             })
             .collect();
         Snapshot {
+            read_map_active: false,
+            read_map_bytes: 0,
+            read_map_pieces: 0,
+            read_map_hits: 0,
+            read_map_misses: 0,
+            read_map_hit_us: 0,
+            read_map_miss_us: 0,
+            read_map_reading_ms: 0,
+            read_map_reading_now: false,
             fps: if stress { 9.4 } else { 7.8 },
             ms: if stress { 106.7 } else { 128.4 },
             low_1pct_fps: if stress { 4.1 } else { 8.3 },

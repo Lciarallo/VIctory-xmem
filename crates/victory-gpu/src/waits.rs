@@ -363,8 +363,6 @@ pub(crate) fn texture_barriers_on() -> bool {
     }
 }
 
-    #[cfg(test)]
-    pub(crate) const NONE: Asked = Asked(0);
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct Asked(u64);
 
@@ -2904,7 +2902,7 @@ impl<T> BarrierBatch<T> {
 }
 
 #[cfg(test)]
-mod tests {
+mod texture_barrier_tests {
     use super::*;
 
     const SYNC_COMPUTE: u32 = 0x80;
