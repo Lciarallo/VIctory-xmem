@@ -2083,6 +2083,7 @@ impl Staging {
         // (`AUDIT_FRAMES`), by the texture's address, so the textures take
         // turns. The guard saw no write: a change the hash finds came another
         // way.
+        crate::um::mark_texture_source(start, size);
         #[cfg(feature = "diagnostics")]
         let mut blind = false;
         if !alone
