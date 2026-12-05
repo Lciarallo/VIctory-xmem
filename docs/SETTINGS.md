@@ -24,6 +24,7 @@ choices or the accepted range.
 | Setting | Default | Values | Effect |
 |---|---|---|---|
 | `VICTORY_FSR_4K` | unset | quality, balanced, performance | FSR 4 (or FSR 3.1 fallback on RDNA 2/3) to the output size. **Requires `CONSOLE=series-x` and `./setup.sh fsr4`** |
+| `VICTORY_FSR_PROVIDER` | unset | 3.1 | Use the analytic FSR 3.1 upscaler even where the FSR 4.1 network is offered. On an RX 6700 XT (RDNA 2, no matrix units) it measured about +7% fps (25.2 vs 23.5 at 5120x1440 from a 1706x480 render), with a softer image |
 | `VICTORY_FSR_HOST` | unset | 0, 1 | FSR 4 for the title's own upscaling at its own sizes, any profile (`CONSOLE=series-s`: 720p to 1080p). **Requires `./setup.sh fsr4`** |
 | `VICTORY_FSR_AUTO_EXPOSURE` | unset | 0 | `0`: the host upscaler without its own exposure, which the title asks for. With FSR 4's INT8 build (RDNA 3) the shade otherwise comes out at about half its brightness. Only the title's own temporal upscaling (`VICTORY_FSR_4K`, `VICTORY_FSR_HOST`), not frame generation. Other values are ignored with a warning |
 | `VICTORY_FSR_PRE_EXPOSURE` | unset | a number above 0 | The pre-exposure each upscaling tells the host in place of the title's 1; the picture keeps its level. With FSR 4 INT8, `0.25` and `VICTORY_FSR_AUTO_EXPOSURE=0` give the shade as without FSR (measured without frame generation; with it, some runs still come out dark). Only the title's own temporal upscaling. `0`, negative or non-numbers are ignored with a warning and the title's value is kept |
