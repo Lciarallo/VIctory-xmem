@@ -7,6 +7,9 @@
 #   - VICTORY_RECORDS=0          (clean character faces)
 #   - VICTORY_TEXTURE_NO_WAIT=0  (avoids stale remapped textures on faces)
 #   - VICTORY_FSR_4K=performance + VICTORY_OUTPUT=2560x1440 (720p render -> 1440p FSR4)
+#   - VICTORY_FRAME_INTERVAL_MS=16.667 (60 fps; since upstream #400 an unset value
+#     keeps the title's 30 fps cap, and 10 runs past 60 and drifts from the audio)
+#   - VICTORY_TEXTURE_BARRIERS=1 (texture barriers of PR #408)
 #
 # Optional overrides:
 #   RT=1           Enable ray tracing (VICTORY_BVH_BUILDER=1)
@@ -15,6 +18,7 @@
 #   FSR=0          Disable FSR 4 upscaler
 #   ROOM=75        Lower texture VRAM budget further if needed
 #   GAMESCOPE=0    Launch without gamescope
+#   FRAME_MS=33.333  30 fps cap (title's interval)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$(readlink -f "$0")")" && pwd)"
@@ -29,6 +33,8 @@ args=(
   "VICTORY_OUTPUT=${OUT:-2560x1440}"
   "VICTORY_RECORDS_SNAPSHOT=${SNAP:-1}"
   "VICTORY_BVH_BUILDER=${RT:-0}"
+  "VICTORY_FRAME_INTERVAL_MS=${FRAME_MS:-16.667}"
+  "VICTORY_TEXTURE_BARRIERS=${TEXTURE_BARRIERS:-1}"
 )
 
 if [ -n "${EXTRA_ARGS:-}" ]; then

@@ -18,8 +18,12 @@ On top of `lobomfz/VIctory-xmem`:
 - **Distributed view-table reader-writer lock (`BrLock`)**: replaces `std::sync::RwLock` on `VIEWS` in `victory-gpu` so recording threads do not contend on a single atomic counter.
 - **`VICTORY_RECORDS_CBV_ASIDE=1`** & extended pipeline warm timeout (`900s`).
 - **`play-best.sh`**: ready-to-use launch preset with the best measured stability and visuals (`VICTORY_PORT_HEAP=0`, `VICTORY_TEXTURE_ROOM_PERCENT=85`, `VICTORY_RECORDS=0`, `VICTORY_TEXTURE_NO_WAIT=0`, `VICTORY_FSR_4K=performance`, `VICTORY_OUTPUT=2560x1440`, `VICTORY_RECORDS_SNAPSHOT=1`).
+- **Upstream `main` of 2026-12-04 (`b581f7e`) plus open PRs** merged and tested together: #408 (texture barriers, `VICTORY_TEXTURE_BARRIERS=1`), #445, #505, #506, #507, #509, #511, #512, #513, #518, #526, #529, #530, #535, #542, #547, #551, #555 and the translator commits of #369 (memo, counted-loop elision). Left out for conflicts with this fork: #510, #522, #543, #544, #550, #552, #553, #556.
+- **Upstream `main` now keeps the title's 30 fps cap unless `VICTORY_FRAME_INTERVAL_MS` is set** (#400): `play-best.sh` sets `16.667` (60 fps).
 
-Measured on RX 9070 XT + i7-14700F (Linux, Wine + patched RADV): ~36–37 fps avg (intro 36.8–37.0 fps, post-intro 36.4–37.1 fps, max ~49 fps) with clean character faces.
+2026-12-05, same save and settings, 60 fps cap, 2 runs each: this build 44.1 / 44.5 fps avg (1% low 13.8 / 15.0) against 40.5 / 40.5 (12.6 / 13.2) for the previous one, about +9%. `VICTORY_PICK_REFRESH_AHEAD=1` and `VICTORY_CASTABLE_ALIAS=1` (opt-in, #555 and #551) measured within noise (+0.4 fps).
+
+Earlier, measured on RX 9070 XT + i7-14700F (Linux, Wine + patched RADV): ~36–37 fps avg (intro 36.8–37.0 fps, post-intro 36.4–37.1 fps, max ~49 fps) with clean character faces.
 
 ## Quick start
 
